@@ -1,0 +1,316 @@
+module options
+
+import std.data as data
+import std.files.{Files}
+import std.terminal as term
+import environment as environment
+import value.{Value}
+import value as v
+import json as json
+import usage as usage
+
+export class Options {
+  var program: String = ""
+  var has_program: Bool = false
+  var origin: String = "."
+  var from_file: Bool = false
+  var files: Value = v.make("array")
+  var dirs: Value = v.make("array")
+  var named: Value = v.make("object")
+  var positional: Value = v.make("array")
+  var mode: String = "files"
+  var null_input: Bool = false
+  var raw_input: Bool = false
+  var slurp: Bool = false
+  var stream: Bool = false
+  var stream_errors: Bool = false
+  var seq: Bool = false
+  var raw_output: Bool = false
+  var ending: String = "\n"
+  var unbuffered: Bool = false
+  var indent: String = "  "
+  var zero_indent: Bool = false
+  var sorted: Bool = false
+  var ascii: Bool = false
+  var color: Bool = false
+  var monochrome: Bool = false
+  var colors: List[String] = []
+  var warning: String = ""
+  var exit_status: Bool = false
+  var action: String = ""
+  var message: String = ""
+}
+
+fn invalid(mut o: Options, message: String) {
+  o.action = "error"
+  o.message = message + "\nUse jq --help for help with command-line options,\n" +
+    "or see the jq manpage, or online docs at https://jqlang.org\n"
+}
+
+fn single(s: String) -> Value {
+  var pos = 0
+  let item = json.parse(s, mut pos)
+  if item.kind == "eof" or item.kind == "error" or json.parse(s, mut pos).kind != "eof" {
+    return v.make("error")
+  }
+  return item
+}
+
+fn argument(mut o: Options, s: String) {
+  if not o.has_program {
+    o.program = s + ""
+    o.has_program = true
+  } else if o.mode == "args" {
+    v.push(mut o.positional, v.str(s))
+  } else if o.mode == "jsonargs" {
+    let item = single(s)
+    if item.kind == "error" {
+      invalid(mut o, "jq: invalid JSON text passed to --jsonargs")
+      return
+    }
+    v.push(mut o.positional, item)
+  } else {
+    v.push(mut o.files, v.str(s))
+  }
+}
+
+fn load(path: String, raw: Bool) -> Value uses Files {
+  match Files.read(path) {
+    Err(e) => {
+      let reason = if e.message == "Is a directory" { "It's a directory" } else { e.message }
+      return v.make("error", "Could not open " + path + ": " + reason)
+    }
+    Ok(text) => {
+      if raw { return v.str(text) }
+      var items = v.make("array")
+      var pos = 0
+      while pos < len(text) {
+        let item = json.parse(text, mut pos)
+        if item.kind == "eof" { break }
+        if item.kind == "error" { return item }
+        v.push(mut items, item)
+      }
+      return items
+    }
+  }
+}
+
+fn named_arg(mut o: Options, opt: String, name: String, text: String) uses Files {
+  if name in o.named.items { return }
+  if opt == "--arg" {
+    v.put(mut o.named, name, v.str(text))
+  } else if opt == "--argjson" {
+    let item = single(text)
+    if item.kind == "error" {
+      invalid(mut o, "jq: invalid JSON text passed to --argjson")
+      return
+    }
+    v.put(mut o.named, name, item)
+  } else {
+    let item = load(text, opt == "--rawfile")
+    if item.kind == "error" {
+      o.action = "error"
+      o.message = "jq: Bad JSON in " + opt + " " + name + " " + text + ": " + item.text + "\n"
+      return
+    }
+    v.put(mut o.named, name, item)
+  }
+}
+
+fn indentation(mut o: Options, text: String) {
+  let width = match text.to_int() {
+    Ok(n) => n
+    Err(_) => -2
+  }
+  if width < -1 or width > 7 {
+    invalid(mut o, "jq: --indent takes a number between -1 and 7")
+    return
+  }
+  o.zero_indent = width == 0
+  o.indent = if width == -1 { "\t" } else { v.slice("       ", 0, v.nat(width)) }
+}
+
+fn flag(mut o: Options, opt: String) {
+  if opt == "-n" or opt == "--null-input" { o.null_input = true; return }
+  if opt == "-R" or opt == "--raw-input" { o.raw_input = true; return }
+  if opt == "-s" or opt == "--slurp" { o.slurp = true; return }
+  if opt == "-f" or opt == "--from-file" { o.from_file = true; return }
+  if opt == "-e" or opt == "--exit-status" { o.exit_status = true; return }
+  if opt == "-a" or opt == "--ascii-output" { o.ascii = true; return }
+  if opt == "-S" or opt == "--sort-keys" { o.sorted = true; return }
+  if opt == "-M" or opt == "--monochrome-output" { o.monochrome = true; return }
+  if opt == "-C" or opt == "--color-output" { o.color = true; return }
+  if opt == "-r" or opt == "--raw-output" { o.raw_output = true; return }
+  if opt == "-j" or opt == "--join-output" {
+    o.raw_output = true
+    if o.ending != "\0" { o.ending = "" }
+  } else if opt == "--raw-output0" {
+    o.raw_output = true
+    o.ending = "\0"
+  } else if opt == "-c" or opt == "--compact-output" {
+    o.indent = ""
+    o.zero_indent = false
+    return
+  } else if opt == "--tab" { indentation(mut o, "-1"); return }
+  else if opt == "--stream" { o.stream = true; return }
+  else if opt == "--stream-errors" {
+    o.stream = true
+    o.stream_errors = true
+  } else if opt == "--seq" { o.seq = true }
+  else if opt == "--args" { o.mode = "args" }
+  else if opt == "--jsonargs" { o.mode = "jsonargs" }
+  else { command(mut o, opt) }
+}
+
+fn command(mut o: Options, opt: String) {
+  if opt == "-h" or opt == "--help" { o.action = "help" }
+  else if opt == "-V" or opt == "--version" { o.action = "version" }
+  else if opt == "--build-configuration" { o.action = "build" }
+  else if opt == "--unbuffered" { o.unbuffered = true }
+  else if opt == "-b" or opt == "--binary" {
+    // std.cli.write_stdout preserves the bytes.
+    return
+  } else if opt in ["--debug-trace", "--debug-trace=all", "--debug-dump-disasm"] {
+    // The Pear evaluator has no jq bytecode.
+    return
+  } else { invalid(mut o, "jq: Unknown option " + opt) }
+}
+
+fn option(mut o: Options, opt: String, args: List[String], mut i: Nat) uses Files {
+  if opt == "-L" or opt == "--library-path" {
+    if i == len(args) {
+      invalid(mut o, "-L takes a parameter: (e.g. -L /search/path or -L/search/path)")
+      return
+    }
+    v.push(mut o.dirs, v.str(args[i]))
+    i += 1
+  } else if opt == "--indent" {
+    if i == len(args) {
+      invalid(mut o, "jq: --indent takes one parameter")
+      return
+    }
+    indentation(mut o, args[i])
+    i += 1
+  } else if opt in ["--arg", "--argjson", "--rawfile", "--slurpfile"] {
+    if i + 1 >= len(args) {
+      var example = "filename"
+      if opt == "--arg" { example = "value" }
+      if opt == "--argjson" { example = "text" }
+      invalid(mut o, "jq: " + opt + " takes two parameters (e.g. " + opt + " varname " + example + ")")
+      return
+    }
+    named_arg(mut o, opt, args[i], args[i + 1])
+    i += 2
+  } else if opt == "--run-tests" {
+    o.action = "tests"
+    o.files = v.make("array")
+    while i < len(args) {
+      v.push(mut o.files, v.str(args[i]))
+      i += 1
+    }
+  } else { flag(mut o, opt) }
+}
+
+fn program_file(mut o: Options) uses Files {
+  let source = load(o.program, true)
+  if source.kind == "error" {
+    o.action = "error"
+    o.message = "jq: " + source.text + "\n"
+  } else if source.text.contains("\0") {
+    o.action = "error"
+    o.message = "jq: program file contains NUL bytes\n"
+  } else {
+    var end = len(o.program)
+    while end > 0 and o.program[end - 1] != "/" { end -= 1 }
+    if end > 0 { o.origin = v.slice(o.program, 0, (end - 1).max(1)) }
+    o.program = source.text
+  }
+}
+
+// jq orders colors by null, false, true, number, string, array, object and key.
+fn palette(text: String) -> List[String] {
+  var colors = ["\u{1b}[0;90m", "\u{1b}[0;39m", "\u{1b}[0;39m", "\u{1b}[0;39m",
+                "\u{1b}[0;32m", "\u{1b}[1;39m", "\u{1b}[1;39m", "\u{1b}[1;34m"]
+  var i = 0
+  var slot = 0
+  while i < len(text) {
+    let begin = i
+    while i < len(text) and "0123456789;".contains(text[i]) { i += 1 }
+    // jq stops scanning at the end of the eighth code. A final empty
+    // code keeps the default; earlier empty codes emit ESC [ m.
+    let last = i == len(text) or slot == len(colors) - 1
+    if last and begin == i { break }
+    colors[slot] = "\u{1b}[" + v.slice(text, begin, i) + "m"
+    if last { break }
+    if text[i] != ":" { return [] }
+    slot += 1
+    i += 1
+  }
+  colors
+}
+
+export fn parse(args: List[String]) -> Options uses Files {
+  var o = Options()
+  var i = 0
+  var done = false
+  while i < len(args) and o.action == "" {
+    let arg = args[i]
+    i += 1
+    if done or len(arg) < 2 or arg[0] != "-" or not "-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(arg[1]) {
+      argument(mut o, arg)
+    } else if arg == "--" { done = true }
+    else if arg[1] == "-" { option(mut o, arg, args, mut i) }
+    else {
+      var j = 1
+      while j < len(arg) and o.action == "" {
+        if arg[j] == "L" and j + 1 < len(arg) {
+          v.push(mut o.dirs, v.str(v.slice(arg, j + 1, len(arg))))
+          break
+        }
+        option(mut o, "-" + arg[j], args, mut i)
+        j += 1
+      }
+    }
+  }
+  if o.action != "" { return o }
+  let tty = match term.size() {
+    Ok(_) => true
+    // An unsized pseudo-terminal still accepts color. Pipes and regular
+    // files return a different TerminalError (no terminal size available).
+    Err(e) => e.message == "terminal dimensions are unknown"
+  }
+  o.unbuffered = o.unbuffered or tty
+  o.color = not o.monochrome and (o.color or (tty and environment.get("NO_COLOR").text == ""))
+  o.colors = palette(environment.get("JQ_COLORS").text)
+  if len(o.colors) == 0 {
+    o.warning = "Failed to set $JQ_COLORS\n"
+    o.colors = palette("")
+  }
+  if not o.has_program {
+    if o.from_file or tty {
+      o.action = "error"
+      o.message = usage.short() + "For listing the command options, use jq --help.\n"
+      return o
+    }
+    o.program = "."
+  }
+  if o.from_file { program_file(mut o) }
+  if len(o.files.items) == 0 { v.push(mut o.files, v.str("-")) }
+  return o
+}
+
+export fn bindings(o: Options) -> Value {
+  var args = v.make("object")
+  v.put(mut args, "positional", o.positional)
+  v.put(mut args, "named", o.named)
+  // --arg ENV remains in $ARGS.named. Only a lexical binding shadows $ENV.
+  var vars = v.make("object")
+  for name in data.keys(o.named.items) {
+    if name != "ENV" { v.put(mut vars, name, o.named.items[name]) }
+  }
+  v.put(mut vars, "ARGS", args)
+  if not "JQ_BUILD_CONFIGURATION" in vars.items {
+    v.put(mut vars, "JQ_BUILD_CONFIGURATION", v.str(usage.configuration()))
+  }
+  return vars
+}

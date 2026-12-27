@@ -1,0 +1,243 @@
+module suite
+
+import std.cli as cli
+import std.files.{Files}
+import value as v
+import value.{Value}
+import json as json
+import parser as parser
+import modules as modules
+import validate as validate
+import engine as engine
+import ops as ops
+
+class Source {
+  construct(lines: List[String], stdin: Bool, line: Nat) {}
+}
+
+fn report(message: String) -> Nat {
+  match cli.write_stderr((message + "\n").bytes()) {
+    Ok(_) => 1
+    Err(_) => 2
+  }
+}
+
+fn nextLine(mut source: Source) -> Value {
+  var text = ""
+  if source.stdin {
+    match cli.read_line() {
+      Ok(s) => { text = s }
+      Err(e) => { return v.make("error", e.message) }
+    }
+    if text == "" { return v.make("eof") }
+    if text.ends_with("\n") { text = v.slice(text, 0, len(text) - 1) }
+  } else {
+    if source.line >= len(source.lines) { return v.make("eof") }
+    text = source.lines[source.line] + ""
+  }
+  source.line += 1
+  if text.ends_with("\r") { text = v.slice(text, 0, len(text) - 1) }
+  return v.str(text)
+}
+
+fn separator(line: String) -> Bool {
+  let trimmed = line.trim()
+  trimmed == "" or trimmed.starts_with("#")
+}
+
+fn parseLine(line: String) -> Value {
+  var pos = 0
+  let item = json.parse(line, mut pos)
+  if item.kind == "error" or item.kind == "eof" or json.parse(line, mut pos).kind != "eof" {
+    return v.make("error", "Expected one JSON value")
+  }
+  return item
+}
+
+fn checkFailure(issue: Value, marker: String, rows: Value, location: String) -> String {
+  if issue.kind != "error" {
+    print("*** Test program compiled successfully, but should fail at line number " + location)
+    return "malformed"
+  }
+  if marker == "%%FAIL IGNORE MSG" { return "passed" }
+  var actual = issue.text + ""
+  if not actual.starts_with("jq: error") { actual = "jq: error: " + actual }
+  if actual.ends_with("\n") { actual = v.slice(actual, 0, len(actual) - 1) }
+  var expected = ""
+  var i = 0
+  while i < len(rows.items) {
+    if i > 0 { expected = expected + "\n" }
+    expected = expected + v.at(rows, i).text
+    i += 1
+  }
+  if actual != expected {
+    print("*** Erroneous program failed with '" + actual + "', but expected '" + expected + "' at line number " + location)
+    return "malformed"
+  }
+  return "passed"
+}
+
+fn compareResults(results: Value, rows: Value, number: Nat, program: String) -> String {
+  if results.kind != "stream" {
+    print("*** Test program returned " + results.kind + ": " + results.text + " at line " + number.to_string() + ": " + program)
+    return "failed"
+  }
+  var status = "passed"
+  var i = 0
+  while i + 1 < len(rows.items) {
+    let row = v.at(rows, i + 1).text
+    let expected = parseLine(row)
+    let line = (number + i + 2).to_string()
+    if expected.kind == "error" {
+      print("*** Expected result is invalid on line " + line + ": " + row)
+      return "malformed"
+    }
+    if i >= len(results.items) {
+      print("*** Insufficient results for test at line number " + line + ": " + program)
+      return "failed"
+    }
+    let actual = v.at(results, i)
+    let encoded = json.dump(expected, "", false, false)
+    if ops.binary("==", expected, actual).text != "true" {
+      print("*** Expected " + encoded + ", but got " + json.dump(actual, "", false, false) +
+            " for test at line number " + line + ": " + program)
+      status = "failed"
+    }
+    // jq's decimal-number suite also checks the expected value's JSON round trip.
+    let reparsed = parseLine(encoded)
+    if reparsed.kind == "error" or ops.binary("==", expected, reparsed).text != "true" {
+      print("*** Expected result should be equal after reparsing, but got " + encoded +
+            " for test at line " + line + ": " + row)
+      status = "failed"
+    }
+    i += 1
+  }
+  if status == "passed" and len(results.items) > i {
+    let extra = json.dump(v.at(results, i), "", false, false)
+    print("*** Superfluous result: " + extra + " for test at line number " + (number + i + 2).to_string() + ", " + program)
+    return "malformed"
+  }
+  return status
+}
+
+fn runCase(program: String, number: Nat, marker: String, rows: Value, dirs: Value) -> String uses Files {
+  let location = number.to_string() + ": " + program
+  let tree = modules.resolve(parser.parse(program), ".", dirs)
+  let bindings = v.make("object")
+  let issue = validate.check(tree, bindings, program)
+  if marker != "" { return checkFailure(issue, marker, rows, location) }
+  if issue.kind == "error" {
+    print("*** Test program failed to compile at line " + location)
+    print(issue.text)
+    return "malformed"
+  }
+  let line = v.at(rows, 0).text
+  let input = parseLine(line)
+  if input.kind == "error" {
+    print("*** Input is invalid on line " + (number + 1).to_string() + ": " + line)
+    return "malformed"
+  }
+  var ctx = v.make("object")
+  v.put(mut ctx, "dirs", dirs)
+  v.put(mut ctx, "origin", v.str("."))
+  v.put(mut ctx, "inputs", v.make("array"))
+  v.put(mut ctx, "cursor", v.num(0))
+  v.put(mut ctx, "filename", v.str("<stdin>"))
+  v.put(mut ctx, "line", v.num(1))
+  v.put(mut ctx, "debug", v.make("array"))
+  let results = engine.run(tree, input, bindings, mut ctx)
+  // jq_test.c treats the first invalid jq_next result as the end of output.
+  if results.kind == "error" or results.kind == "halt" {
+    let emitted = if "outputs" in results.items { v.get(results, "outputs") } else { v.make("stream") }
+    return compareResults(emitted, rows, number, program)
+  }
+  return compareResults(results, rows, number, program)
+}
+
+fn runSource(mut source: Source, dirs: Value, skip: Int, limit: Int) -> Nat uses Files {
+  var marker = ""
+  var skipped = 0
+  var count = 0
+  var passed = 0
+  var malformed = 0
+  while true {
+    let head = nextLine(mut source)
+    if head.kind == "error" { return report(head.text) }
+    if head.kind == "eof" { break }
+    if separator(head.text) { continue }
+    if head.text == "%%FAIL" or head.text == "%%FAIL IGNORE MSG" {
+      marker = head.text
+      continue
+    }
+    let number = source.line
+    let skipping = skipped < v.nat(skip)
+    if not skipping {
+      if count == 0 and skip >= 0 { print("Skipped " + skipped.to_string() + " tests") }
+      if limit >= 0 and count == v.nat(limit) {
+        print("Hit the number of tests limit (" + limit.to_string() + "), breaking")
+        break
+      }
+      count += 1
+      print("Test #" + (skipped + count).to_string() + ": '" + head.text + "' at line number " + number.to_string())
+    }
+    var rows = v.make("array")
+    while true {
+      let row = nextLine(mut source)
+      if row.kind == "error" { return report(row.text) }
+      if row.kind == "eof" or separator(row.text) { break }
+      if not skipping { v.push(mut rows, row) }
+    }
+    if skipping {
+      skipped += 1
+    } else {
+      let status = runCase(head.text, number, marker, rows, dirs)
+      if status == "passed" { passed += 1 }
+      if status == "malformed" { malformed += 1 }
+    }
+    marker = ""
+  }
+  print(passed.to_string() + " of " + count.to_string() + " tests passed (" + malformed.to_string() + " malformed, " + skipped.to_string() + " skipped)")
+  if skipped < v.nat(skip) {
+    print("WARN: skipped past the end of file, exiting with status 2")
+    return 2
+  }
+  if passed != count { return 1 }
+  return 0
+}
+
+fn runFile(path: String, dirs: Value, skip: Int, limit: Int) -> Nat uses Files {
+  match Files.read(path) {
+    Err(e) => report("fopen: " + e.message)
+    Ok(text) => match text.split("\n") {
+      Err(e) => report(e.message)
+      Ok(lines) => {
+        var source = Source(lines, false, 0)
+        return runSource(mut source, dirs, skip, limit)
+      }
+    }
+  }
+}
+
+export fn run(files: Value, dirs: Value) -> Nat uses Files {
+  var skip: Int = -1
+  var limit: Int = -1
+  var i = 0
+  var haveFile = false
+  while i < len(files.items) {
+    let arg = v.at(files, i).text
+    i += 1
+    if arg == "--skip" or arg == "--take" {
+      if i == len(files.items) { return report(arg + " requires an argument") }
+      let n = v.integer(v.at(files, i))
+      if arg == "--skip" { skip = n } else { limit = n }
+      i += 1
+    } else {
+      let status = runFile(arg, dirs, skip, limit)
+      if status != 0 { return status }
+      haveFile = true
+    }
+  }
+  if haveFile { return 0 }
+  var source = Source([], true, 0)
+  return runSource(mut source, dirs, skip, limit)
+}

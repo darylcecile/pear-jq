@@ -1,0 +1,21 @@
+module environment
+
+import std.env as env
+import value as v
+import value.{Value}
+
+export fn get(name: String) -> Value {
+  match env.get(name) {
+    Ok(secret) => v.str(secret.use())
+    Err(_) => v.make("null")
+  }
+}
+
+export fn snapshot() -> Value {
+  var result = v.make("object")
+  for name in env.names() {
+    let item = get(name)
+    if item.kind == "string" { v.put(mut result, name, item) }
+  }
+  result
+}

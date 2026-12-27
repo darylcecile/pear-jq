@@ -1,0 +1,58 @@
+{
+  "checks": {
+    "jq-bench": {
+      "command": "python3 -B .groundwork/scripts/bench.py",
+      "kind": "performance",
+      "expect": "Both binaries exit with status 0, produce empty stderr and match upstream jq 1.8.2 stdout byte for byte on all nine workloads. Each workload reports median wall time and peak resident memory for both binaries.",
+      "covers": ["jq-benchmark"],
+      "artifacts": ["benchmark.md", "benchmark.json"],
+      "result": "result.json",
+      "metrics": {
+        "startup-jq-ms": {"unit": "ms"},
+        "startup-pear-ms": {"unit": "ms"},
+        "startup-jq-rss": {"unit": "MiB"},
+        "startup-pear-rss": {"unit": "MiB"},
+        "compact-jq-ms": {"unit": "ms"},
+        "compact-pear-ms": {"unit": "ms"},
+        "compact-jq-rss": {"unit": "MiB"},
+        "compact-pear-rss": {"unit": "MiB"},
+        "field-jq-ms": {"unit": "ms"},
+        "field-pear-ms": {"unit": "ms"},
+        "field-jq-rss": {"unit": "MiB"},
+        "field-pear-rss": {"unit": "MiB"},
+        "filter-jq-ms": {"unit": "ms"},
+        "filter-pear-ms": {"unit": "ms"},
+        "filter-jq-rss": {"unit": "MiB"},
+        "filter-pear-rss": {"unit": "MiB"},
+        "reduce-jq-ms": {"unit": "ms"},
+        "reduce-pear-ms": {"unit": "ms"},
+        "reduce-jq-rss": {"unit": "MiB"},
+        "reduce-pear-rss": {"unit": "MiB"},
+        "sort-jq-ms": {"unit": "ms"},
+        "sort-pear-ms": {"unit": "ms"},
+        "sort-jq-rss": {"unit": "MiB"},
+        "sort-pear-rss": {"unit": "MiB"},
+        "group-jq-ms": {"unit": "ms"},
+        "group-pear-ms": {"unit": "ms"},
+        "group-jq-rss": {"unit": "MiB"},
+        "group-pear-rss": {"unit": "MiB"},
+        "regex-jq-ms": {"unit": "ms"},
+        "regex-pear-ms": {"unit": "ms"},
+        "regex-jq-rss": {"unit": "MiB"},
+        "regex-pear-rss": {"unit": "MiB"},
+        "range-jq-ms": {"unit": "ms"},
+        "range-pear-ms": {"unit": "ms"},
+        "range-jq-rss": {"unit": "MiB"},
+        "range-pear-rss": {"unit": "MiB"}
+      }
+    }
+  },
+  "behaviours": {
+    "jq-benchmark": {
+      "description": "Compare native Pear jq and jq 1.8.2 output, wall time and peak resident memory on nine CLI workloads.",
+      "entry": "python3 -B .groundwork/scripts/bench.py",
+      "paths": [".groundwork/scripts/bench.py", ".groundwork/scripts/cli.py"],
+      "guide": ".groundwork/guides/bench.md"
+    }
+  }
+}

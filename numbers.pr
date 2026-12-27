@@ -1,0 +1,1777 @@
+module numbers
+
+import std.json as native
+import std.maths as m
+import value as v
+import value.{ Value }
+
+// Pear Float is finite. A special value stores zero for NaN and +/-MAX for infinity.
+class Real {
+  construct(x: Float, special: Bool) {
+  }
+}
+
+fn infinity(negative: Bool) -> Real {
+  let limit = 1.7976931348623157e308
+  if negative {
+    return Real(-limit, true)
+  }
+  Real(limit, true)
+}
+
+fn nan(n: Real) -> Bool {
+  n.special and n.x == 0.0
+}
+
+fn digit(x: Nat) -> Float {
+  match x {
+    49 => 1.0
+    50 => 2.0
+    51 => 3.0
+    52 => 4.0
+    53 => 5.0
+    54 => 6.0
+    55 => 7.0
+    56 => 8.0
+    57 => 9.0
+    _ => 0.0
+  }
+}
+
+// Keep the rounding residual when shifting the decimal point. Multiplication
+// by 8 and 2 is exact, so their sum recovers the low part of 10 * x.
+fn timesTen(mut x: Float, mut low: Float) {
+  let product = x * 10.0
+  let correction = ((x * 8.0 - product) + x * 2.0) + low * 10.0
+  x = product + correction
+  low = (product - x) + correction
+}
+
+fn divideTen(mut x: Float, mut low: Float) {
+  let q = x / 10.0
+  let correction = (((x - q * 8.0) - q * 2.0) + low) / 10.0
+  x = q + correction
+  low = (q - x) + correction
+}
+
+fn exponent(s: Bytes, offset: Nat) -> Int {
+  var i = offset
+  let negative = i < len(s) and s[i] == 45
+  if negative or (i < len(s) and s[i] == 43) {
+    i += 1
+  }
+  var n: Int = 0
+  // jq decimal literals can have ten-digit negative exponents.
+  while i < len(s) and n < 1000000000 {
+    if s[i] < 48 or s[i] > 57 {
+      break
+    }
+    n = n * 10 + v.signed(s[i] - 48)
+    i += 1
+  }
+  if negative {
+    return -n
+  }
+  n
+}
+
+fn parse(text: String) -> Real {
+  let s = text.bytes()
+  var i = 0
+  let negative = text.starts_with("-")
+  if negative or text.starts_with("+") {
+    i += 1
+  }
+  if i < len(s) and (s[i] == 73 or s[i] == 105) {
+    return infinity(negative)
+  }
+  var x = 0.0
+  var low = 0.0
+  var scale: Int = 0
+  var point = false
+  var significant = 0
+  var discarded = 0
+  var odd = false
+  while i < len(s) {
+    let ch = s[i]
+    i += 1
+    if ch == 46 {
+      point = true
+      continue
+    }
+    if ch == 69 or ch == 101 {
+      scale += exponent(s, i)
+      break
+    }
+    if ch < 48 or ch > 57 {
+      return Real(0.0, true)
+    }
+    if point {
+      scale -= 1
+    }
+    // jq reduces a literal to 17 significant digits with ties to even before
+    // binary64 conversion. Keep the original text for exact comparisons.
+    if significant >= 17 {
+      if significant == 17 {
+        discarded = ch - 48
+      } else if discarded == 5 and ch != 48 {
+        discarded = 6
+      }
+      significant += 1
+      scale += 1
+      continue
+    }
+    if significant > 0 or ch != 48 {
+      significant += 1
+    }
+    if significant == 17 {
+      odd = ch % 2 == 1
+    }
+    if x < 9.0e14 {
+      x = x * 10.0 + digit(ch)
+    } else {
+      timesTen(mut x, mut low)
+      let d = digit(ch)
+      let sum = x + d
+      low += (x - sum) + d
+      x = sum
+    }
+  }
+  if discarded > 5 or (discarded == 5 and odd) {
+    low += 1.0
+  }
+  if x == 0.0 or scale < -355 {
+    return Real(0.0, false)
+  }
+  if scale > 308 {
+    return infinity(negative)
+  }
+  if low == 0.0 and scale >= -22 and scale <= 22 {
+    var factor = 1.0
+    repeat v.nat(m.abs(scale)) {
+      factor *= 10.0
+    }
+    if scale < 0 {
+      x /= factor
+    } else {
+      x *= factor
+    }
+  } else {
+    while scale < 0 {
+      divideTen(mut x, mut low)
+      scale += 1
+    }
+    while scale > 0 {
+      if x > 1.7976931348623157e307 {
+        return infinity(negative)
+      }
+      if x == 1.7976931348623157e307 {
+        if low >= 4.9896007738368e290 or scale > 1 {
+          return infinity(negative)
+        }
+        x = 1.7976931348623157e308
+        low = 0.0
+        break
+      }
+      timesTen(mut x, mut low)
+      scale -= 1
+    }
+    x += low
+  }
+  if negative {
+    x = -x
+  }
+  Real(x, false)
+}
+
+// Return y and k with abs(input) = y * 2^k and 1 <= y < 2 for nonzero input.
+fn parts(input: Float) -> (Float, Int) {
+  var y = m.abs(input)
+  var k: Int = 0
+  if y == 0.0 {
+    return (y, k)
+  }
+  while y >= 18446744073709551616.0 {
+    y /= 18446744073709551616.0
+    k += 64
+  }
+  while y < 5.421010862427522e-20 {
+    y *= 18446744073709551616.0
+    k -= 64
+  }
+  while y >= 2.0 {
+    y /= 2.0
+    k += 1
+  }
+  while y < 1.0 {
+    y *= 2.0
+    k -= 1
+  }
+  (y, k)
+}
+
+fn decimal(coefficient: Nat, scale: Int) -> String {
+  var n = coefficient
+  var e = scale
+  if n == 0 {
+    return "0"
+  }
+  while n % 10 == 0 {
+    n /= 10
+    e += 1
+  }
+  let digits = n.to_string()
+  let point = v.signed(len(digits)) + e
+  if point <= -4 or e > 15 {
+    var head = digits[0] + ""
+    if len(digits) > 1 {
+      head += "." + v.slice(digits, 1, len(digits))
+    }
+    let sign = if point <= 0 {
+      "-"
+    } else {
+      "+"
+    }
+    let power = m.abs(point - 1)
+    let pad = if power < 10 {
+      "0"
+    } else {
+      ""
+    }
+    return head + "e" + sign + pad + power.to_string()
+  }
+  if point <= 0 {
+    var head = "0."
+    repeat v.nat(-point) {
+      head += "0"
+    }
+    return head + digits
+  }
+  if e < 0 {
+    let pos = v.nat(point)
+    return v.slice(digits, 0, pos) + "." + v.slice(digits, pos, len(digits))
+  }
+  var result = digits + ""
+  repeat v.nat(e) {
+    result += "0"
+  }
+  result
+}
+
+fn wholeDigit(x: Float) -> Nat {
+  if x < 5.0 {
+    if x < 2.0 {
+      return (x >= 1.0).to_nat()
+    }
+    if x < 3.0 {
+      return 2
+    }
+    if x < 4.0 {
+      return 3
+    }
+    return 4
+  }
+  if x < 7.0 {
+    if x < 6.0 {
+      return 5
+    }
+    return 6
+  }
+  if x < 8.0 {
+    return 7
+  }
+  if x < 9.0 {
+    return 8
+  }
+  if x < 10.0 {
+    return 9
+  }
+  10
+}
+
+// Above 2^53 an integer result can have shorter decimal spellings. Test the
+// midpoint bounds exactly: a rounded boundary can change the next operation.
+fn largeIntegerText(n: Nat) -> String {
+  var power = 9007199254740992
+  var half = 1
+  while n >= power * 2 {
+    power *= 2
+    half *= 2
+  }
+  // Midpoints belong to the even significand. At a power of two the spacing
+  // on the lower side is half as large.
+  let upper = half - (n % (half * 4) != 0).to_nat()
+  let lower = if n == power {
+    half / 2
+  } else {
+    upper
+  }
+  var best = n
+  var step = 1
+  while step <= n / 10 {
+    step *= 10
+    let down = n % step
+    let up = step - down
+    if up <= upper and (down > lower or up < down or (up == down and n / step % 2 == 1)) {
+      best = n + up
+    } else if down <= lower {
+      best = n - down
+    } else {
+      break
+    }
+  }
+  decimal(best, 0)
+}
+
+// Emit the first decimal inside the interval that rounds back to x. The
+// distance to the previous float is smaller at exact powers of two.
+fn positiveText(x: Float) -> String {
+  if x == 0.0 {
+    return "0"
+  }
+  if x >= 9007199254740992.0 and x < 9223372036854775808.0 {
+    return largeIntegerText(v.nat(integer(x)))
+  }
+  var y = x
+  var low = 0.0
+  var e: Int = 0
+  while y >= 10.0 {
+    divideTen(mut y, mut low)
+    e += 1
+  }
+  while y < 1.0 {
+    timesTen(mut y, mut low)
+    e -= 1
+  }
+  let (mantissa, k) = parts(x)
+  var units = mantissa * 4503599627370496.0
+  if k < -1022 {
+    units = x / 5.0e-324
+  }
+  let even = units % 2.0 == 0.0
+  var upper = y * 0.5 / units
+  var lower = upper
+  if mantissa == 1.0 and k > -1022 {
+    lower *= 0.5
+  }
+  var digits = 0
+  repeat 17 {
+    let d = wholeDigit(y)
+    digits = digits * 10 + d
+    if d == 10 {
+      return decimal(digits, e)
+    }
+    y -= digit(d + 48)
+    let rest = y + low
+    let down = rest < lower or (even and rest == lower)
+    let up = 1.0 - rest < upper or (even and 1.0 - rest == upper)
+    if up or down {
+      if up and (not down or rest > 0.5 or (rest == 0.5 and digits % 2 == 1)) {
+        digits += 1
+      }
+      return decimal(digits, e)
+    }
+    low = (y - rest) + low
+    y = rest
+    timesTen(mut y, mut low)
+    upper *= 10.0
+    lower *= 10.0
+    e -= 1
+  }
+  decimal(digits, e + 1)
+}
+
+fn computed(text: String) -> Value {
+  Value("number", text, {}, true)
+}
+
+fn floatText(x: Float) -> String fails native.JsonError {
+  try native.stringify(try native.from_float(x))
+}
+
+fn number(x: Float) -> Value {
+  if -9007199254740992.0 < x < 9007199254740992.0 {
+    if x % 1.0 == 0.0 {
+      return v.num(integer(x))
+    }
+    // For non-integral values in plain notation, std.json uses the same
+    // decimal spelling as jq, including ties at the final digit.
+    if x <= -0.0001 or x >= 0.0001 {
+      match floatText(x) {
+        Ok(text) => {
+          return computed(text)
+        }
+        Err(_) => {
+        }
+      }
+    }
+  }
+  if x < 0.0 {
+    return computed("-" + positiveText(-x))
+  }
+  computed(positiveText(x))
+}
+
+fn inf(negative: Bool) -> Value {
+  if negative {
+    return computed("-Infinity")
+  }
+  computed("Infinity")
+}
+
+fn invalid() -> Value {
+  computed("NaN")
+}
+
+fn zeroError(a: Value, b: Value, remainder: Bool) -> Value {
+  let suffix = if remainder {
+    " (remainder)"
+  } else {
+    ""
+  }
+  v.make("error", "number (" + a.text + ") and number (" + b.text + ") cannot be divided" + suffix + " because the divisor is zero")
+}
+
+// jq truncates both operands of % and saturates them at the signed 64-bit limits.
+fn integer(x: Float) -> Int {
+  let limit: Int = 9223372036854775807
+  if x >= 9223372036854775808.0 {
+    return limit
+  }
+  if x <= -9223372036854775808.0 {
+    return -limit - 1
+  }
+  var remaining = m.abs(x)
+  var place = 1.0
+  var bit: Int = 1
+  while place * 2.0 <= remaining {
+    place *= 2.0
+    bit *= 2
+  }
+  var n: Int = 0
+  while bit > 0 {
+    if remaining >= place {
+      n += bit
+      remaining -= place
+    }
+    bit /= 2
+    place *= 0.5
+  }
+  if x < 0.0 {
+    return -n
+  }
+  n
+}
+
+fn sum(x: Float, y: Float) -> Value {
+  let half = 8.988465674311579e307
+  if m.abs(x) >= half or m.abs(y) >= half {
+    let z = x * 0.5 + y * 0.5
+    if m.abs(z) > half {
+      return inf(z < 0.0)
+    }
+    return number(z * 2.0)
+  }
+  number(x + y)
+}
+
+fn product(x: Float, y: Float) -> Value {
+  if m.abs(y) > 1.0 and m.abs(x) >= 1.7976931348623157e308 / m.abs(y) {
+    if m.abs(x) > 1.7976931348623157e308 / m.abs(y) {
+      return inf((x < 0.0) != (y < 0.0))
+    }
+    let half = x * 0.5 * y
+    if m.abs(half) > 8.988465674311579e307 {
+      return inf(half < 0.0)
+    }
+    return number(half * 2.0)
+  }
+  number(x * y)
+}
+
+fn quotient(x: Float, y: Float) -> Value {
+  if m.abs(y) < 1.0 and m.abs(x) >= 1.7976931348623157e308 * m.abs(y) {
+    if m.abs(x) > 1.7976931348623157e308 * m.abs(y) {
+      return inf((x < 0.0) != (y < 0.0))
+    }
+    let half = x * 0.5 / y
+    if m.abs(half) > 8.988465674311579e307 {
+      return inf(half < 0.0)
+    }
+    return number(half * 2.0)
+  }
+  number(x / y)
+}
+
+// Reserve the first integer outside the fast path for the decimal parser.
+// Longer literals must go through its 17-digit rounding step.
+fn integerOperand(text: String) -> Int {
+  let outside: Int = 9007199254740992
+  let precision: Int = 100000000000000000
+  match text.to_int() {
+    Ok(n) if -precision < n < precision => n
+    _ => outside
+  }
+}
+
+fn operand(text: String, n: Int) -> Real {
+  if n == 9007199254740992 {
+    return parse(text)
+  }
+  Real(asFloat(n), false)
+}
+
+// A zero sum is negative only when both terms are negative zero. Subtraction
+// reverses the sign of the second term before the addition.
+fn negativeZeroSum(op: String, a: Value, b: Value) -> Bool {
+  (op == "+" or op == "-") and a.text.starts_with("-") and (b.text.starts_with("-") == (op == "+"))
+}
+
+fn floating(op: String, a: Value, b: Value, first: Int, second: Int) -> Value {
+  let left = operand(a.text, first)
+  let right = operand(b.text, second)
+  let x = left.x
+  let y = right.x
+  if op == "/" and y == 0.0 and not nan(right) {
+    return zeroError(a, b, false)
+  }
+  if nan(left) or nan(right) {
+    return invalid()
+  }
+  if op == "%" {
+    let divisor = integer(y)
+    if divisor == 0 {
+      return zeroError(a, b, true)
+    }
+    if divisor == -1 {
+      return v.num(0)
+    }
+    let r = integer(x) % divisor
+    if r > 9007199254740991 or r < -9007199254740991 {
+      return number(asFloat(r))
+    }
+    return v.num(r)
+  }
+  if left.special or right.special {
+    let negative = (x < 0.0) != (y < 0.0)
+    if op == "*" {
+      if x == 0.0 or y == 0.0 {
+        return invalid()
+      }
+      return inf(negative)
+    }
+    if op == "/" {
+      if left.special and right.special {
+        return invalid()
+      }
+      if right.special {
+        if negative {
+          return computed("-0")
+        }
+        return v.num(0)
+      }
+      return inf(negative)
+    }
+    if left.special and right.special and negative == (op == "+") {
+      return invalid()
+    }
+    if left.special {
+      return inf(x < 0.0)
+    }
+    return inf((y < 0.0) != (op == "-"))
+  }
+  if (op == "*" or op == "/") and (x == 0.0 or y == 0.0) and a.text.starts_with("-") != b.text.starts_with("-") {
+    return computed("-0")
+  }
+  if x == 0.0 and y == 0.0 and negativeZeroSum(op, a, b) {
+    return computed("-0")
+  }
+  match op {
+    "+" => sum(x, y)
+    "-" => sum(x, -y)
+    "*" => product(x, y)
+    "/" => quotient(x, y)
+    _ => v.make("error", "Unknown numeric operator: " + op)
+  }
+}
+
+// Keep ordinary integer operations on Pear Int while they are exact in binary64.
+export fn binary(op: String, a: Value, b: Value) -> Value {
+  let limit: Int = 9007199254740991
+  let x = integerOperand(a.text)
+  let y = integerOperand(b.text)
+  if x > limit or y > limit or x < -limit or y < -limit {
+    return floating(op, a, b, x, y)
+  }
+  if (x == 0 or y == 0) and (op == "*" or (op == "/" and y != 0)) and a.text.starts_with("-") != b.text.starts_with("-") {
+    return computed("-0")
+  }
+  if op == "+" or op == "-" {
+    if x == 0 and y == 0 and negativeZeroSum(op, a, b) {
+      return computed("-0")
+    }
+    let result = if op == "+" {
+      x + y
+    } else {
+      x - y
+    }
+    if -limit <= result <= limit {
+      return v.num(result)
+    }
+  }
+  if op == "*" and (y == 0 or m.abs(x) <= limit / m.abs(y)) {
+    return v.num(x * y)
+  }
+  if op == "/" or op == "%" {
+    if y == 0 {
+      return zeroError(a, b, op == "%")
+    }
+    if op == "%" {
+      return v.num(x % y)
+    }
+    if x % y == 0 {
+      return v.num(x / y)
+    }
+  }
+  floating(op, a, b, x, y)
+}
+
+// Locate the first significant digit and its decimal exponent without
+// expanding long coefficients or exponents into zero-padded strings.
+fn leading(s: Bytes) -> (Nat, Int) {
+  var i = 0
+  var first = len(s)
+  var point = false
+  var e: Int = 0
+  while i < len(s) {
+    let ch = s[i]
+    if ch == 69 or ch == 101 {
+      e += exponent(s, i + 1)
+      break
+    }
+    if ch == 46 {
+      point = true
+    }
+    if ch >= 48 and ch <= 57 {
+      if point {
+        e -= 1
+      }
+      if first < len(s) {
+        e += 1
+      } else if ch != 48 {
+        first = i
+      }
+    }
+    i += 1
+  }
+  (first, e)
+}
+
+fn decimalOrder(a: String, b: String) -> Int {
+  let x = a.bytes()
+  let y = b.bytes()
+  let (i0, e) = leading(x)
+  let (j0, f) = leading(y)
+  let negative = a.starts_with("-") and i0 < len(x)
+  if negative != (b.starts_with("-") and j0 < len(y)) {
+    if negative {
+      return -1
+    }
+    return 1
+  }
+  var direction: Int = 1
+  if negative {
+    direction = -1
+  }
+  if i0 == len(x) and j0 == len(y) {
+    return 0
+  }
+  if i0 == len(x) {
+    return -1
+  }
+  if j0 == len(y) {
+    return 1
+  }
+  if e < f {
+    return -direction
+  }
+  if e > f {
+    return direction
+  }
+  var i = i0
+  var j = j0
+  while i < len(x) or j < len(y) {
+    if i < len(x) and x[i] == 46 {
+      i += 1
+    }
+    if j < len(y) and y[j] == 46 {
+      j += 1
+    }
+    if i < len(x) and x[i] > 57 {
+      i = len(x)
+    }
+    if j < len(y) and y[j] > 57 {
+      j = len(y)
+    }
+    let dx = if i < len(x) {
+      x[i]
+    } else {
+      48
+    }
+    let dy = if j < len(y) {
+      y[j]
+    } else {
+      48
+    }
+    if dx < dy {
+      return -direction
+    }
+    if dx > dy {
+      return direction
+    }
+    i += 1
+    j += 1
+  }
+  0
+}
+
+fn binaryOrder(left: Real, right: Real) -> Int {
+  if left.x < right.x {
+    return -1
+  }
+  if left.x > right.x {
+    return 1
+  }
+  // Infinity shares a magnitude with the greatest finite Float in Real.
+  if left.special == right.special {
+    return 0
+  }
+  if left.special == (left.x < 0.0) {
+    return -1
+  }
+  1
+}
+
+export fn compare(a: Value, b: Value) -> Int {
+  let rounded = a.computed or b.computed
+  // Exact signed integer order also works for binary64 up to and including 2^53.
+  let limit: Int = 9007199254740992
+  match a.text.to_int() {
+    Ok(x) if not rounded or (-limit <= x and x <= limit) => {
+      match b.text.to_int() {
+        Ok(y) if not rounded or (-limit <= y and y <= limit) => {
+          if x < y {
+            return -1
+          }
+          if x > y {
+            return 1
+          }
+          return 0
+        }
+        _ => {
+        }
+      }
+    }
+    _ => {
+    }
+  }
+  if a.text.ends_with("NaN") or a.text.ends_with("nan") {
+    return -1
+  }
+  if b.text.ends_with("NaN") or b.text.ends_with("nan") {
+    return 1
+  }
+  if a.text == b.text {
+    return 0
+  }
+  if rounded {
+    return binaryOrder(parse(a.text), parse(b.text))
+  }
+  if a.text == "-Infinity" or b.text == "Infinity" {
+    return -1
+  }
+  if a.text == "Infinity" or b.text == "-Infinity" {
+    return 1
+  }
+  decimalOrder(a.text, b.text)
+}
+
+fn withSign(x: Float, negative: Bool) -> Float {
+  if negative {
+    return -m.abs(x)
+  }
+  m.abs(x)
+}
+
+fn pair(first: Value, second: Value) -> Value {
+  var result = v.make("array")
+  v.push(mut result, first)
+  v.push(mut result, second)
+  result
+}
+
+fn root(x: Float) -> Float {
+  match m.sqrt(x) {
+    Ok(y) => y
+    Err(_) => 0.0
+  }
+}
+
+fn roundTo(name: String, x: Float) -> Float {
+  if name == "floor" {
+    return match m.floor(x) {
+      Ok(y) => y
+      Err(_) => x
+    }
+  }
+  if name == "ceil" {
+    return match m.ceil(x) {
+      Ok(y) => y
+      Err(_) => x
+    }
+  }
+  let fraction = x % 1.0
+  let whole = x - fraction
+  if name == "trunc" {
+    return whole
+  }
+  if name != "round" and m.abs(fraction) == 0.5 and whole % 2.0 == 0.0 {
+    return whole
+  }
+  match m.round(x) {
+    Ok(y) => y
+    Err(_) => x
+  }
+}
+
+// log(z) = 2 * atanh((z-1)/(z+1)). Reduce the argument near one first.
+fn logSeries(t: Float) -> Float {
+  let square = t * t
+  var divisor = 23.0
+  var sum = 0.0
+  repeat 12 {
+    sum = 1.0 / divisor + square * sum
+    divisor -= 2.0
+  }
+  2.0 * t * sum
+}
+
+fn asFloat(n: Int) -> Float {
+  // Pear exposes the binary64 conversion on a typed JSON integer.
+  match native.from_int(n).as_float() {
+    Ok(x) => x
+    Err(_) => parse(n.to_string()).x
+  }
+}
+
+fn logarithm(x: Float, baseTwo: Bool = false) -> Float {
+  let (mantissa, k) = parts(x)
+  var z = mantissa
+  var power = asFloat(k)
+  if z > 1.4142135623730951 {
+    z *= 0.5
+    power += 1.0
+  }
+  let logZ = logSeries((z - 1.0) / (z + 1.0))
+  if baseTwo {
+    return power + logZ * 1.4426950408889634
+  }
+  power * 0.6931471803691238 + (power * 1.9082149292705877e-10 + logZ)
+}
+
+fn logOnePlus(x: Float) -> Float {
+  if m.abs(x) <= 0.25 {
+    return logSeries(x / (2.0 + x))
+  }
+  logarithm(1.0 + x)
+}
+
+fn twoPower(x: Float) -> Float {
+  if x < -1022.0 {
+    if x < -1074.0 {
+      return 0.0
+    }
+    return twoPower(x + 64.0) * 5.421010862427522e-20
+  }
+  match m.pow(2.0, x) {
+    Ok(y) => y
+    Err(_) => 0.0
+  }
+}
+
+fn expMinusOne(x: Float) -> Float {
+  var divisor = 16.0
+  var sum = 0.0
+  repeat 16 {
+    sum = (1.0 + sum) * x / divisor
+    divisor -= 1.0
+  }
+  sum
+}
+
+// The caller bounds x to the range with a finite exponential.
+fn exponential(x: Float) -> Float {
+  if x < -745.1332191019411 {
+    return 0.0
+  }
+  let k = roundTo("round", x * 1.4426950408889634)
+  let rest = (x - k * 0.6931471803691238) - k * 1.9082149292705877e-10
+  let factor = 1.0 + expMinusOne(rest)
+  if k == 1024.0 {
+    return (factor * 2.0) * twoPower(1023.0)
+  }
+  if k < -1022.0 {
+    return (factor * twoPower(k + 64.0)) * 5.421010862427522e-20
+  }
+  factor * twoPower(k)
+}
+
+fn power(x: Float, y: Float) -> Value {
+  if x < 0.0 and y % 1.0 != 0.0 {
+    return invalid()
+  }
+  if x == 0.0 and y < 0.0 {
+    return inf(false)
+  }
+  match m.pow(x, y) {
+    Ok(z) => number(z)
+    Err(_) => {
+      if (m.abs(x) < 1.0) == (y > 0.0) {
+        return v.num(0)
+      }
+      inf(x < 0.0 and y % 2.0 != 0.0)
+    }
+  }
+}
+
+fn atan(x: Float) -> Float {
+  let z = m.abs(x)
+  if z == 1.0 {
+    return withSign(0.7853981633974483, x < 0.0)
+  }
+  var t = z
+  if z > 1.0 {
+    t = 1.0 / z
+  }
+  // Two half-angle reductions put the series argument below tan(pi/16).
+  repeat 2 {
+    t /= 1.0 + root(1.0 + t * t)
+  }
+  var divisor = 25.0
+  var sum = 0.0
+  repeat 13 {
+    sum = 1.0 / divisor - t * t * sum
+    divisor -= 2.0
+  }
+  var angle = 4.0 * t * sum
+  if z > 1.0 {
+    angle = 1.5707963267948966 - angle
+  }
+  withSign(angle, x < 0.0)
+}
+
+fn atan2(y: Float, x: Float) -> Float {
+  var angle = 0.0
+  if m.abs(y) > m.abs(x) {
+    angle = 1.5707963267948966 - atan(m.abs(x / y))
+  } else if x != 0.0 {
+    angle = atan(m.abs(y / x))
+  }
+  if x < 0.0 {
+    angle = 3.141592653589793 - angle
+  }
+  withSign(angle, y < 0.0)
+}
+
+fn trig(name: String, x: Float) -> Value {
+  if name == "atan" {
+    return number(atan(x))
+  }
+  if name == "asin" or name == "acos" {
+    if m.abs(x) > 1.0 {
+      return invalid()
+    }
+    let other = root((1.0 - x) * (1.0 + x))
+    if name == "asin" {
+      return number(atan2(x, other))
+    }
+    return number(atan2(other, x))
+  }
+  if name == "sin" {
+    return match m.sin(x) {
+      Ok(y) => number(y)
+      Err(_) => invalid()
+    }
+  }
+  let cosine = match m.cos(x) {
+    Ok(y) => y
+    Err(_) => 0.0
+  }
+  if name == "cos" {
+    return number(cosine)
+  }
+  if cosine == 0.0 {
+    return inf(x < 0.0)
+  }
+  match m.sin(x) {
+    Ok(y) => quotient(y, cosine)
+    Err(_) => invalid()
+  }
+}
+
+fn hyperbolic(name: String, x: Float) -> Value {
+  let z = m.abs(x)
+  if name == "atanh" {
+    if z > 1.0 {
+      return invalid()
+    }
+    if z == 1.0 {
+      return inf(x < 0.0)
+    }
+    return number(0.5 * (logOnePlus(x) - logOnePlus(-x)))
+  }
+  if name == "asinh" or name == "acosh" {
+    if name == "acosh" and x < 1.0 {
+      return invalid()
+    }
+    if z > 1.0e150 {
+      return number(withSign(logarithm(z) + 0.6931471805599453, x < 0.0))
+    }
+    if name == "acosh" {
+      return number(logOnePlus((x - 1.0) + root((x - 1.0) * (x + 1.0))))
+    }
+    return number(withSign(logOnePlus(z + z * z / (1.0 + root(1.0 + z * z))), x < 0.0))
+  }
+  if name == "tanh" {
+    if z > 20.0 {
+      return number(withSign(1.0, x < 0.0))
+    }
+    if z < 0.25 {
+      let t = expMinusOne(2.0 * z)
+      return number(withSign(t / (t + 2.0), x < 0.0))
+    }
+    let t = exponential(-2.0 * z)
+    return number(withSign((1.0 - t) / (1.0 + t), x < 0.0))
+  }
+  if z > 710.4758600739439 {
+    return inf(name == "sinh" and x < 0.0)
+  }
+  if z > 709.0 {
+    return number(withSign(exponential(z - 0.6931471805599453), name == "sinh" and x < 0.0))
+  }
+  if name == "sinh" and z < 0.5 {
+    return number((expMinusOne(x) - expMinusOne(-x)) * 0.5)
+  }
+  let t = exponential(z)
+  if name == "cosh" {
+    return number((t + 1.0 / t) * 0.5)
+  }
+  number(withSign((t - 1.0 / t) * 0.5, x < 0.0))
+}
+
+fn logValue(name: String, x: Float) -> Value {
+  if name == "log1p" {
+    if x < -1.0 {
+      return invalid()
+    }
+    if x == -1.0 {
+      return inf(true)
+    }
+    return number(logOnePlus(x))
+  }
+  if x == 0.0 {
+    return inf(true)
+  }
+  if name == "logb" {
+    let (mantissa, k) = parts(x)
+    return v.num(k)
+  }
+  if x < 0.0 {
+    return invalid()
+  }
+  if name == "log10" {
+    let result = logarithm(x) * 0.4342944819032518
+    let near = roundTo("round", result)
+    if near >= -307.0 and near <= 308.0 {
+      match m.pow(10.0, near) {
+        Ok(y) if x == y => {
+          return number(near)
+        }
+        _ => {
+        }
+      }
+    }
+    return number(result)
+  }
+  number(logarithm(x, name == "log2"))
+}
+
+fn rootValue(x: Float, cube: Bool) -> Value {
+  if not cube {
+    if x < 0.0 {
+      return invalid()
+    }
+    return number(root(x))
+  }
+  if x == 0.0 {
+    return v.num(0)
+  }
+  let z = m.abs(x)
+  let y = exponential(logarithm(z) / 3.0)
+  let improved = (2.0 * y + z / (y * y)) / 3.0
+  number(withSign(improved, x < 0.0))
+}
+
+fn decomposition(name: String, x: Float) -> Value {
+  if name == "modf" {
+    let f = x % 1.0
+    return pair(number(f), number(x - f))
+  }
+  let (mantissa, k) = parts(x)
+  let signed = withSign(mantissa, x < 0.0)
+  if name == "significand" {
+    return number(signed)
+  }
+  if x == 0.0 {
+    return pair(v.num(0), v.num(0))
+  }
+  pair(number(signed * 0.5), v.num(k + 1))
+}
+
+fn remainder(name: String, x: Float, y: Float) -> Value {
+  if y == 0.0 {
+    return invalid()
+  }
+  let r = x % y
+  if name == "fmod" {
+    return number(r)
+  }
+  let z = m.abs(y)
+  let far = z - m.abs(r)
+  let odd = if z > 8.988465674311579e307 {
+    m.abs(x) >= z
+  } else {
+    m.abs(x % (2.0 * z)) >= z
+  }
+  if m.abs(r) > far or (m.abs(r) == far and odd) {
+    return number(withSign(far, x >= 0.0))
+  }
+  number(r)
+}
+
+fn scaleBinary(name: String, x: Float, y: Float) -> Value {
+  if name == "scalb" and y % 1.0 != 0.0 {
+    return invalid()
+  }
+  if x == 0.0 or y < -2100.0 {
+    return v.num(0)
+  }
+  if y > 2100.0 {
+    return inf(x < 0.0)
+  }
+  let (mantissa, k) = parts(x)
+  let e = k + integer(y)
+  if e > 1023 {
+    return inf(x < 0.0)
+  }
+  if e < -1075 {
+    return v.num(0)
+  }
+  if e < -1022 {
+    return number(withSign(mantissa * twoPower(asFloat(e + 64)) * 5.421010862427522e-20, x < 0.0))
+  }
+  number(withSign(mantissa * twoPower(asFloat(e)), x < 0.0))
+}
+
+fn adjacent(x: Float, y: Float) -> Value {
+  if x == y {
+    return number(x)
+  }
+  if x == 0.0 {
+    return number(withSign(5.0e-324, y < 0.0))
+  }
+  let (mantissa, k) = parts(x)
+  var e = k - 52
+  if mantissa == 1.0 and (x < 0.0) == (x < y) {
+    e -= 1
+  }
+  let step = twoPower(asFloat(e.max(-1074)))
+  sum(x, withSign(step, y < x))
+}
+
+// Use the power series near zero and Laplace's continued fraction for the tail.
+fn errorFunction(x: Float, complement: Bool) -> Value {
+  let z = m.abs(x)
+  var tail = 0.0
+  if z < 1.5 {
+    var term = z
+    var total = z
+    var k = 1.0
+    while k <= 32.0 and term != 0.0 {
+      term *= -z * z / k
+      total += term / (2.0 * k + 1.0)
+      k += 1.0
+    }
+    let result = withSign(1.1283791670955126 * total, x < 0.0)
+    if complement {
+      return number(1.0 - result)
+    }
+    return number(result)
+  }
+  if z < 28.0 {
+    var fraction = 0.0
+    var k = 48.0
+    repeat 96 {
+      fraction = k / (z + fraction)
+      k -= 0.5
+    }
+    tail = 0.5641895835477563 * exponential(-z * z) / (z + fraction)
+  }
+  if not complement {
+    return number(withSign(1.0 - tail, x < 0.0))
+  }
+  if x < 0.0 {
+    return number(2.0 - tail)
+  }
+  number(tail)
+}
+
+fn logGamma(x: Float) -> Float {
+  var y = x
+  var adjustment = 0.0
+  while y < 12.0 {
+    adjustment -= logarithm(y)
+    y += 1.0
+  }
+  let t = (1.0 / y) / y
+  let correction = (1.0 / 12.0 - t * (1.0 / 360.0 - t * (1.0 / 1260.0 - t * (1.0 / 1680.0 - t * (1.0 / 1188.0 - t * 691.0 / 360360.0))))) / y
+  (y - 0.5) * (logarithm(y) - 1.0) + 0.41893853320467274 + correction + adjustment
+}
+
+fn gamma(name: String, x: Float) -> Value {
+  let poles = x <= 0.0 and x % 1.0 == 0.0
+  if poles or x > 2.55998332785163e305 {
+    if name == "lgamma_r" {
+      return pair(inf(false), v.num(1))
+    }
+    if name == "tgamma" and x < 0.0 {
+      return invalid()
+    }
+    return inf(false)
+  }
+  if x > 0.0 and x % 1.0 == 0.0 and x <= 171.0 {
+    var factorial = 1.0
+    var i = 2.0
+    while i < x {
+      factorial *= i
+      i += 1.0
+    }
+    if name == "tgamma" {
+      return number(factorial)
+    }
+    if name == "lgamma_r" {
+      return pair(number(logarithm(factorial)), v.num(1))
+    }
+    return number(logarithm(factorial))
+  }
+  var magnitude = 0.0
+  var negative = false
+  if x < 0.0 {
+    let fraction = x % 2.0
+    let sine = match m.sin(3.141592653589793 * fraction) {
+      Ok(y) => y
+      Err(_) => 0.0
+    }
+    negative = sine < 0.0
+    if sine == 0.0 {
+      return inf(negative)
+    }
+    magnitude = 1.1447298858494002 - logarithm(m.abs(sine)) - logGamma(1.0 - x)
+  } else {
+    magnitude = logGamma(x)
+  }
+  if name == "lgamma_r" {
+    let sign = if negative {
+      v.num(-1)
+    } else {
+      v.num(1)
+    }
+    return pair(number(magnitude), sign)
+  }
+  if name != "tgamma" {
+    return number(magnitude)
+  }
+  if magnitude > 709.782712893384 {
+    return inf(negative)
+  }
+  number(withSign(exponential(magnitude), negative))
+}
+
+// J0 and J1 power series. Differentiate the harmonic-number correction in
+// Y0 to get Y1; negative orders then follow by parity.
+fn besselSeries(z: Float, second: Bool) -> (Float, Float) {
+  let factor = -0.25 * z * z
+  var term = 1.0
+  var j0 = 1.0
+  var j1 = 1.0
+  var harmonic = 0.0
+  var h0 = 0.0
+  var h1 = 0.0
+  var k = 1.0
+  while k < 50.0 and term != 0.0 {
+    term *= factor / (k * k)
+    j0 += term
+    j1 += term / (k + 1.0)
+    harmonic += 1.0 / k
+    h0 -= harmonic * term
+    h1 += 2.0 * k * harmonic * term
+    k += 1.0
+  }
+  j1 *= 0.5 * z
+  if not second {
+    return (j0, j1)
+  }
+  let c = logarithm(z) - 0.11593151565841245
+  let y0 = 0.6366197723675814 * (c * j0 + h0)
+  if z < 5.56268464626801e-309 {
+    return (y0, 0.0)
+  }
+  (y0, 0.6366197723675814 * (c * j1 + (h1 - j0) / z))
+}
+
+fn besselLarge(z: Float, first: Bool, second: Bool) -> Float {
+  let sine = match m.sin(z) {
+    Ok(y) => y
+    Err(_) => 0.0
+  }
+  let cosine = match m.cos(z) {
+    Ok(y) => y
+    Err(_) => 0.0
+  }
+  var p = 1.0
+  var q = 0.0
+  var term = 1.0
+  let mu = if first {
+    4.0
+  } else {
+    0.0
+  }
+  var k = 1.0
+  repeat 24 {
+    let odd = 2.0 * k - 1.0
+    term *= ((mu - odd * odd) / (8.0 * k)) / z
+    if k % 2.0 == 1.0 {
+      q += term
+    } else {
+      term = -term
+      p += term
+    }
+    k += 1.0
+  }
+  let c = if first {
+    sine - cosine
+  } else {
+    cosine + sine
+  }
+  let s = if first {
+    -cosine - sine
+  } else {
+    sine - cosine
+  }
+  let factor = 0.5641895835477563 / root(z)
+  if second {
+    return factor * (s * p + c * q)
+  }
+  factor * (c * p - s * q)
+}
+
+fn bessel(name: String, order: Float, x: Float) -> Value {
+  let n = m.abs(order - order % 1.0)
+  let second = name.starts_with("y")
+  if second and x < 0.0 {
+    return invalid()
+  }
+  let flip = n % 2.0 == 1.0 and ((order < 0.0) != (x < 0.0))
+  let z = m.abs(x)
+  if z == 0.0 {
+    if second {
+      return inf(not flip)
+    }
+    if n == 0.0 {
+      return v.num(1)
+    }
+    return v.num(0)
+  }
+  if second and z < 5.56268464626801e-309 and n >= 1.0 {
+    return inf(not flip)
+  }
+  if n > 100000.0 {
+    return v.make("error", "Bessel order out of range")
+  }
+  let (base, first) = if z < 12.0 {
+    besselSeries(z, second)
+  } else {
+    (besselLarge(z, false, second), besselLarge(z, true, second))
+  }
+  if n == 0.0 {
+    return number(base)
+  }
+  var prev = base
+  var term = first
+  if not second and n > z and n > 1.0 {
+    if z < 1.0e-160 {
+      return v.num(0)
+    }
+    // Backward recurrence avoids amplifying the independent Y solution.
+    var above = 0.0
+    var current = 1.0
+    var k = n + 64.0
+    term = 0.0
+    while k >= 1.0 {
+      if m.abs(current) > 1.0e100 {
+        current *= 1.0e-200
+        above *= 1.0e-200
+        term *= 1.0e-200
+      }
+      if k == n {
+        term = current
+      }
+      let below = (2.0 * k / z) * current - above
+      above = current
+      current = below
+      k -= 1.0
+    }
+    if m.abs(current) >= m.abs(above) {
+      if current == 0.0 {
+        return v.num(0)
+      }
+      term = term / current * base
+    } else {
+      term = term / above * first
+    }
+  } else {
+    var k = 1.0
+    while k < n {
+      if z < 1.0e-150 or m.abs(term) > 1.0e300 {
+        return inf(not flip)
+      }
+      let factor = (2.0 * k) / z
+      if factor > 1.0 and m.abs(term) >= 1.7976931348623157e308 / factor {
+        return inf(not flip)
+      }
+      let next = term * factor - prev
+      prev = term
+      term = next
+      k += 1.0
+    }
+  }
+  if flip {
+    term = -term
+  }
+  number(term)
+}
+
+fn twoInputs(name: String, left: Real, right: Real, negative: Bool) -> Value {
+  let x = left.x
+  let y = right.x
+  if name == "pow" and ((x == 1.0) or (y == 0.0 and not nan(right))) {
+    return v.num(1)
+  }
+  if name == "hypot" and ((left.special and not nan(left)) or (right.special and not nan(right))) {
+    return inf(false)
+  }
+  if nan(left) or nan(right) {
+    if name == "fmax" or name == "fmin" {
+      if left.special and not nan(left) {
+        return inf(x < 0.0)
+      }
+      if right.special and not nan(right) {
+        return inf(y < 0.0)
+      }
+      if not nan(left) {
+        return number(x)
+      }
+      if not nan(right) {
+        return number(y)
+      }
+    }
+    return invalid()
+  }
+  if name == "copysign" {
+    if left.special {
+      return inf(negative)
+    }
+    if x == 0.0 and negative {
+      return computed("-0")
+    }
+    return number(withSign(x, negative))
+  }
+  if name == "fmax" or name == "fmin" {
+    let chosen = if (x > y) == (name == "fmax") {
+      left
+    } else {
+      right
+    }
+    if chosen.special {
+      return inf(chosen.x < 0.0)
+    }
+    return number(chosen.x)
+  }
+  if name == "fdim" {
+    if x <= y {
+      return v.num(0)
+    }
+    if left.special or right.special {
+      return inf(false)
+    }
+    return sum(x, -y)
+  }
+  if name == "atan2" {
+    if left.special and not right.special {
+      return number(withSign(1.5707963267948966, x < 0.0))
+    }
+    if right.special and not left.special {
+      if y < 0.0 {
+        return number(withSign(3.141592653589793, x < 0.0))
+      }
+      return v.num(0)
+    }
+    return number(atan2(x, y))
+  }
+  if name == "hypot" {
+    let a = m.max(m.abs(x), m.abs(y))
+    if a == 0.0 {
+      return v.num(0)
+    }
+    let t = m.min(m.abs(x), m.abs(y)) / a
+    return product(a, root(1.0 + t * t))
+  }
+  if name == "pow" {
+    if right.special {
+      if m.abs(x) == 1.0 {
+        return v.num(1)
+      }
+      if (m.abs(x) > 1.0) == (y > 0.0) {
+        return inf(false)
+      }
+      return v.num(0)
+    }
+    if left.special {
+      if y < 0.0 {
+        return v.num(0)
+      }
+      return inf(x < 0.0 and m.abs(y % 2.0) == 1.0)
+    }
+    return power(x, y)
+  }
+  if name == "nextafter" or name == "nexttoward" {
+    if right.special and x == y {
+      return inf(y < 0.0)
+    }
+    if left.special {
+      return number(x)
+    }
+    return adjacent(x, y)
+  }
+  if name == "ldexp" or name == "scalb" or name == "scalbln" {
+    if left.special {
+      return inf(x < 0.0)
+    }
+    return scaleBinary(name, x, y)
+  }
+  if name == "jn" or name == "yn" {
+    return bessel(name, x, y)
+  }
+  if left.special {
+    return invalid()
+  }
+  if right.special {
+    return number(x)
+  }
+  remainder(name, x, y)
+}
+
+fn nonfinite(name: String, x: Real) -> Value {
+  if nan(x) {
+    if name == "modf" {
+      return pair(invalid(), invalid())
+    }
+    if name == "frexp" {
+      return pair(invalid(), v.num(0))
+    }
+    return invalid()
+  }
+  let negative = x.x < 0.0
+  if name == "modf" {
+    return pair(v.num(0), inf(negative))
+  }
+  if name == "frexp" {
+    return pair(inf(negative), v.num(0))
+  }
+  if name == "j0" or name == "j1" {
+    return v.num(0)
+  }
+  if name == "y0" or name == "y1" {
+    if negative {
+      return invalid()
+    }
+    return v.num(0)
+  }
+  if name == "atan" {
+    return number(withSign(1.5707963267948966, negative))
+  }
+  if name == "tanh" or name == "erf" {
+    return number(withSign(1.0, negative))
+  }
+  if name == "erfc" {
+    if negative {
+      return v.num(2)
+    }
+    return v.num(0)
+  }
+  if name.starts_with("exp") {
+    if not negative {
+      return inf(false)
+    }
+    if name == "expm1" {
+      return v.num(-1)
+    }
+    return v.num(0)
+  }
+  if name == "fabs" or name == "cosh" or name == "logb" or name == "lgamma" {
+    return inf(false)
+  }
+  if name == "sin" or name == "cos" or name == "tan" or name == "asin" or name == "acos" or name == "atanh" {
+    return invalid()
+  }
+  if negative and (name.starts_with("log") or name == "sqrt" or name == "acosh" or name == "tgamma") {
+    return invalid()
+  }
+  inf(negative)
+}
+
+fn unary(name: String, x: Float) -> Value {
+  if name == "fabs" {
+    return number(m.abs(x))
+  }
+  if name == "sqrt" or name == "cbrt" {
+    return rootValue(x, name == "cbrt")
+  }
+  if name == "floor" or name == "ceil" or name == "round" or name == "rint" or name == "nearbyint" or name == "trunc" {
+    let y = roundTo(name, x)
+    if y == 0.0 and x < 0.0 {
+      return computed("-0")
+    }
+    return number(y)
+  }
+  if name.starts_with("log") {
+    return logValue(name, x)
+  }
+  if name == "exp2" {
+    return power(2.0, x)
+  }
+  if name == "exp10" {
+    return power(10.0, x)
+  }
+  if name == "exp" or name == "expm1" {
+    if x > 709.782712893384 {
+      return inf(false)
+    }
+    if name == "exp" {
+      return number(exponential(x))
+    }
+    if m.abs(x) < 0.5 {
+      return number(expMinusOne(x))
+    }
+    return number(exponential(x) - 1.0)
+  }
+  if name == "modf" or name == "frexp" or name == "significand" {
+    return decomposition(name, x)
+  }
+  if name == "erf" or name == "erfc" {
+    return errorFunction(x, name == "erfc")
+  }
+  if name.ends_with("gamma") or name == "lgamma_r" {
+    return gamma(name, x)
+  }
+  if name == "j0" or name == "j1" or name == "y0" or name == "y1" {
+    let order = if name.ends_with("0") {
+      0.0
+    } else {
+      1.0
+    }
+    return bessel(name, order, x)
+  }
+  if name.ends_with("h") {
+    return hyperbolic(name, x)
+  }
+  trig(name, x)
+}
+
+fn typeError(a: Value) -> Value {
+  var shown = a.text + ""
+  if a.kind == "string" {
+    shown = "\"" + shown + "\""
+  }
+  if a.kind == "null" {
+    shown = "null"
+  }
+  if a.kind == "array" {
+    shown = "[]"
+  }
+  if a.kind == "object" {
+    shown = "{}"
+  }
+  v.make("error", a.kind + " (" + shown + ") number required")
+}
+
+export fn math(name: String, a: Value, b: Value) -> Value {
+  if name == "nan" {
+    return invalid()
+  }
+  if name == "infinite" {
+    return inf(false)
+  }
+  if name == "abs" {
+    if a.kind == "number" and a.text.starts_with("-") {
+      return a with { text: v.slice(a.text, 1, len(a.text)) }
+    }
+    return a with {}
+  }
+  if name == "isnan" or name == "isinfinite" or name == "isfinite" or name == "isnormal" {
+    if a.kind != "number" {
+      return v.flag(false)
+    }
+    let n = parse(a.text)
+    if name == "isnan" {
+      return v.flag(nan(n))
+    }
+    if name == "isinfinite" {
+      return v.flag(n.special and not nan(n))
+    }
+    if name == "isfinite" {
+      return v.flag(not n.special or nan(n))
+    }
+    return v.flag(not n.special and m.abs(n.x) >= 2.2250738585072014e-308)
+  }
+  let key = " " + name + " "
+  let two = " atan2 copysign drem fdim fmax fmin fmod hypot jn ldexp nextafter nexttoward pow remainder scalb scalbln yn ".contains(key)
+  let one = " acos acosh asin asinh atan atanh cbrt ceil cos cosh erf erfc exp exp2 exp10 expm1 fabs floor frexp gamma j0 j1 lgamma lgamma_r log log10 log1p log2 logb modf nearbyint rint round significand sin sinh sqrt tan tanh tgamma trunc y0 y1 ".contains(key)
+  if not one and not two {
+    return v.make("unknown")
+  }
+  if a.kind != "number" {
+    return typeError(a)
+  }
+  if two {
+    if b.kind != "number" {
+      return typeError(b)
+    }
+    return twoInputs(name, parse(a.text), parse(b.text), b.text.starts_with("-"))
+  }
+  let n = parse(a.text)
+  if n.special {
+    return nonfinite(name, n)
+  }
+  unary(name, n.x)
+}

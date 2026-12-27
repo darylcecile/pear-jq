@@ -1,0 +1,842 @@
+module parser
+
+import std.data as data
+import value as v
+import value.{Value}
+import json as json
+
+// One token of lookahead. In a quoted string the parser reads the source
+// directly, resuming tokenization only inside interpolations and after '"'.
+class Cursor {
+  construct(source: String, begin: Nat, pos: Nat, token: String, text: String, targets: Map[String, Bool], native: String) {}
+  var target: String = ""
+  var offset: Nat = 0
+  var first: Nat = 0
+  var last: Nat = 0
+  var order: Nat = 0
+  var more: Bool = false
+  var previousEnd: Nat = 0
+  var eofBegin: Nat = 0
+  var nesting: Nat = 0
+  var deferred: Bool = false
+}
+
+class SyntaxError {
+  construct(message: String) {}
+}
+
+fn location(p: Cursor, offset: Nat) -> (Nat, Nat) {
+  var line = 1
+  var column = 1
+  var i = 0
+  while i < offset {
+    if p.source[i] == "\n" {
+      line += 1
+      column = 1
+    } else {
+      column += 1
+    }
+    i += 1
+  }
+  (line, column)
+}
+
+fn diagnostic(p: Cursor, message: String, begin: Nat, end: Nat) -> SyntaxError {
+  let (line, column) = location(p, begin)
+  let first = begin + 1 - column
+  var last = begin
+  while last < len(p.source) and p.source[last] != "\n" { last += 1 }
+  let excerpt = v.slice(p.source, first, last)
+  let indent = len(v.slice(p.source, first, begin).bytes())
+  let width = len(v.slice(p.source, begin, last.min(end)).bytes()).max(1)
+  var marker = ""
+  repeat indent { marker += " " }
+  repeat width { marker += "^" }
+  SyntaxError(message + " at <top-level>, line " + line.to_string() + ", column " +
+              (indent + 1).to_string() + ":\n    " + excerpt + "\n    " + marker)
+}
+
+fn problem(p: Cursor, message: String) -> SyntaxError {
+  if p.begin == len(p.source) and p.begin > 0 {
+    return diagnostic(p, message, p.eofBegin, p.pos)
+  }
+  diagnostic(p, message, p.begin, p.pos)
+}
+
+// During diagnostic replay, isolate one use of the name at a time. This lets
+// validation distinguish a bound use in an earlier scope from the failing one.
+fn skipReference(mut p: Cursor, name: String, begin: Nat, end: Nat) -> Bool {
+  if not (name in p.targets) { return false }
+  if begin < p.offset { return true }
+  if p.last != 0 { p.more = true }
+  if p.last != 0 and begin > p.first { return true }
+  p.target = name + ""
+  p.deferred = false
+  p.first = begin
+  p.order = begin
+  p.last = end
+  false
+}
+
+// jq compiles the index before its base, and the initializer before a fold's
+// source. Keep the original spans for underlining while ordering those errors.
+fn compileSecondFirst(mut p: Cursor, begin: Nat, second: Nat) {
+  if p.last == 0 or p.first < begin { return }
+  if p.first < second { p.order += p.begin - second }
+  else { p.order -= second - begin }
+}
+
+fn errors(messages: String, count: Nat) -> String {
+  if count == 1 { return messages + "" }
+  "jq: error: " + messages + "\njq: " + count.to_string() + " compile errors\n"
+}
+
+export fn undefinedNames(source: String, targets: Map[String, Bool], native: String, unresolved: fn(Value, String) -> Bool) -> String {
+  var issues: Map[Nat, String] = {}
+  var deferred = true
+  var offset = 0
+  while offset < len(source) {
+    var p = Cursor(source, 0, 0, "", "", targets, native)
+    p.offset = offset
+    var meta = v.make("null")
+    match program(mut p, mut meta) {
+      Ok(tree) => {
+        if p.last == 0 { break }
+        // jq compiles closures only after the enclosing program compiles.
+        if (deferred or not p.deferred) and unresolved(tree, p.target) {
+          if deferred and not p.deferred {
+            issues = {}
+            deferred = false
+          }
+          let issue = diagnostic(p, p.target + " is not defined", p.first, p.last)
+          data.put(mut issues, p.order, issue.message)
+        }
+        if not p.more { break }
+        offset = p.first + 1
+      }
+      Err(_) => { break }
+    }
+  }
+  if len(issues) == 0 { return "" }
+  var messages = ""
+  for index in data.sort(data.keys(issues)) {
+    if messages != "" { messages += "\njq: error: " }
+    messages += issues[index]
+  }
+  errors(messages, len(issues))
+}
+
+fn expected(p: Cursor, what: String) -> SyntaxError {
+  var found = if p.token == "eof" { "end of file" } else { "'" + p.text + "'" }
+  if keyword(p.token) { found = p.token + "" }
+  if p.token == "ident" { found = "IDENT" }
+  if p.token == "number" { found = "LITERAL" }
+  if p.token == "binding" { found = "BINDING" }
+  if p.nesting == 0 and p.token in ["}", "]", ")"] { found = "INVALID_CHARACTER" }
+  if what == "" { return problem(p, "syntax error, unexpected " + found) }
+  problem(p, "syntax error, unexpected " + found + ", expecting " + what)
+}
+
+fn peek(p: Cursor, offset: Nat = 0) -> String {
+  let i = p.pos + offset
+  if i >= len(p.source) { return "" }
+  p.source[i] + ""
+}
+
+fn digit(c: String) -> Bool {
+  c >= "0" and c <= "9"
+}
+
+fn initial(c: String) -> Bool {
+  c == "_" or (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+}
+
+fn word(c: String) -> Bool {
+  initial(c) or digit(c)
+}
+
+fn keyword(s: String) -> Bool {
+  s in ["as", "def", "module", "import", "include", "if", "then", "else", "elif",
+        "reduce", "foreach", "end", "and", "or", "try", "catch", "label", "break"]
+}
+
+fn spaces(mut p: Cursor) {
+  while p.pos < len(p.source) {
+    let c = p.source[p.pos]
+    if c in " \t\r\n" {
+      p.eofBegin = p.pos
+      while p.pos < len(p.source) and p.source[p.pos] in " \t\r\n" { p.pos += 1 }
+    } else if c == "#" {
+      p.pos += 1
+      while p.pos < len(p.source) and peek(p) != "\n" {
+        let ch = peek(p)
+        p.pos += 1
+        if ch == "\\" {
+          if peek(p) == "\r" and peek(p, 1) == "\n" { p.pos += 1 }
+          if peek(p) == "\\" or peek(p) == "\n" { p.pos += 1 }
+        }
+      }
+      if p.pos < len(p.source) { p.pos += 1 }
+      p.eofBegin = p.pos - 1
+    } else {
+      break
+    }
+  }
+}
+
+fn scanNumber(mut p: Cursor) {
+  while digit(peek(p)) { p.pos += 1 }
+  if peek(p) == "." {
+    p.pos += 1
+    while digit(peek(p)) { p.pos += 1 }
+  }
+  if peek(p) == "e" or peek(p) == "E" {
+    let exponent = p.pos
+    p.pos += 1
+    if peek(p) == "+" or peek(p) == "-" { p.pos += 1 }
+    if not digit(peek(p)) { p.pos = exponent }
+    while digit(peek(p)) { p.pos += 1 }
+  }
+  p.token = "number"
+  p.text = v.slice(p.source, p.begin, p.pos)
+}
+
+fn scanName(mut p: Cursor, prefix: String) {
+  if prefix != "" { p.pos += 1 }
+  let first = p.pos
+  while word(peek(p)) { p.pos += 1 }
+  if prefix == "" or prefix == "$" {
+    while peek(p) == ":" and peek(p, 1) == ":" and initial(peek(p, 2)) {
+      p.pos += 2
+      while word(peek(p)) { p.pos += 1 }
+    }
+  }
+  p.text = v.slice(p.source, first, p.pos)
+  if prefix == "@" {
+    p.token = "format"
+    p.text = "@" + p.text
+  } else if prefix == "." {
+    p.token = "field"
+  } else if prefix == "$" {
+    p.token = if p.text == "__loc__" { "loc" } else { "binding" }
+  } else {
+    p.token = if keyword(p.text) { p.text } else { "ident" }
+  }
+}
+
+fn advance(mut p: Cursor) {
+  if p.token == "(" or p.token == "[" or p.token == "{" { p.nesting += 1 }
+  if p.nesting > 0 and (p.token == ")" or p.token == "]" or p.token == "}") { p.nesting -= 1 }
+  p.previousEnd = p.pos
+  spaces(mut p)
+  if p.pos == len(p.source) and p.pos == p.previousEnd {
+    // jq uses the last lexer match, including trailing whitespace, at EOF.
+    p.eofBegin = p.begin
+    if p.pos > 0 and p.source[p.pos - 1] == "\"" { p.eofBegin = p.pos - 1 }
+  }
+  p.begin = p.pos
+  let c = peek(p)
+  if c == "" {
+    p.token = "eof"
+    p.text = ""
+  } else if digit(c) or (c == "." and digit(peek(p, 1))) {
+    scanNumber(mut p)
+  } else if initial(c) {
+    scanName(mut p, "")
+  } else if ((c == "$" or c == ".") and initial(peek(p, 1))) or (c == "@" and word(peek(p, 1))) {
+    scanName(mut p, c)
+  } else {
+    p.pos += 1
+    let two = c + peek(p)
+    if (two == "//" and peek(p, 1) == "=") or (two == "?/" and peek(p, 1) == "/") {
+      p.token = two + peek(p, 1)
+      p.pos += 2
+    } else if two in ["!=", "==", "//", "|=", "+=", "-=", "*=", "/=", "%=", "<=", ">=", ".."] {
+      p.token = two
+      p.pos += 1
+    } else {
+      p.token = c
+    }
+    p.text = p.token + ""
+  }
+}
+
+fn accept(mut p: Cursor, token: String) -> Bool {
+  if p.token != token { return false }
+  advance(mut p)
+  true
+}
+
+fn expect(mut p: Cursor, token: String) fails SyntaxError {
+  if not accept(mut p, token) { return Err(expected(p, token)) }
+}
+
+fn unary(kind: String, child: Value, text: String = "") -> Value {
+  var node = v.make(kind, text)
+  v.push(mut node, child)
+  node
+}
+
+fn pair(kind: String, left: Value, right: Value, text: String = "") -> Value {
+  var node = unary(kind, left, text)
+  v.push(mut node, right)
+  node
+}
+
+fn literal(item: Value) -> Value {
+  unary("literal", item)
+}
+
+fn locValue(p: Cursor) -> Value {
+  let (line, column) = location(p, p.begin)
+  var obj = v.make("object")
+  v.put(mut obj, "file", v.str("<top-level>"))
+  v.put(mut obj, "line", v.num(v.signed(line)))
+  literal(obj)
+}
+
+// Decode adjacent escapes together so JSON surrogate pairs stay intact.
+// Literal control characters (including newlines) are legal in jq strings.
+fn stringPart(mut p: Cursor) -> String fails SyntaxError {
+  var result = ""
+  while p.pos < len(p.source) and peek(p) != "\"" {
+    if peek(p) != "\\" {
+      result += peek(p)
+      p.pos += 1
+    } else if peek(p, 1) == "(" {
+      break
+    } else {
+      p.begin = p.pos
+      while peek(p) == "\\" and peek(p, 1) != "(" {
+        if peek(p, 1) == "" { return Err(problem(p, "Invalid escape")) }
+        let unicode = peek(p, 1) == "u"
+        p.pos += 2
+        if unicode {
+          repeat 4 {
+            if p.pos == len(p.source) or not (peek(p) in "0123456789abcdefABCDEF") {
+              return Err(problem(p, "Invalid Unicode escape"))
+            }
+            p.pos += 1
+          }
+        }
+      }
+      let quoted = "\"" + v.slice(p.source, p.begin, p.pos) + "\""
+      var i = 0
+      let decoded = json.parse(quoted, mut i)
+      if decoded.kind != "string" {
+        let explanation = decoded.text + " (while parsing '" + quoted + "')"
+        return Err(problem(p, explanation))
+      }
+      result += decoded.text
+    }
+  }
+  result
+}
+
+fn stringExpr(mut p: Cursor, format: String = "@text") -> Value fails SyntaxError {
+  if p.token != "\"" { return Err(expected(p, "a string")) }
+  let first = try stringPart(mut p)
+  var result = literal(v.str(first))
+  while peek(p) == "\\" {
+    p.pos += 2
+    p.token = "\""
+    advance(mut p)
+    let expr = try query(mut p)
+    if p.token != ")" { return Err(expected(p, ")")) }
+    let formatted = pair("pipe", expr, v.make("call", format))
+    result = pair("binary", result, formatted, "+")
+    let suffix = try stringPart(mut p)
+    if suffix != "" { result = pair("binary", result, literal(v.str(suffix)), "+") }
+  }
+  if peek(p) != "\"" { return Err(problem(p, "Unterminated string")) }
+  p.pos += 1
+  p.token = "\""
+  advance(mut p)
+  result
+}
+
+fn quotedKey(mut p: Cursor) -> Value fails SyntaxError {
+  let format = p.text + ""
+  if accept(mut p, "format") { return try stringExpr(mut p, format) }
+  try stringExpr(mut p)
+}
+
+fn identifier(mut p: Cursor) -> Value fails SyntaxError {
+  let name = p.text + ""
+  if accept(mut p, "binding") { return v.make("var", name) }
+  if accept(mut p, "ident") { return v.make("call", name) }
+  Err(expected(p, "a variable or identifier"))
+}
+
+fn functionCall(mut p: Cursor) -> Value fails SyntaxError {
+  let name = p.text + ""
+  advance(mut p)
+  if not accept(mut p, "(") {
+    if name == "null" { return literal(v.make("null")) }
+    if name == "false" or name == "true" { return literal(v.flag(name == "true")) }
+    return v.make("call", name)
+  }
+  var call = v.make("call", name)
+  v.push(mut call, try query(mut p))
+  while accept(mut p, ";") { v.push(mut call, try query(mut p)) }
+  try expect(mut p, ")")
+  call
+}
+
+fn definition(mut p: Cursor, library: Bool) -> Value fails SyntaxError {
+  let name = p.text + ""
+  try expect(mut p, "ident")
+  var params = v.make("params")
+  if accept(mut p, "(") {
+    v.push(mut params, try identifier(mut p))
+    while accept(mut p, ";") { v.push(mut params, try identifier(mut p)) }
+    try expect(mut p, ")")
+  }
+  try expect(mut p, ":")
+  let bodyBegin = p.begin
+  let body = try query(mut p)
+  if p.first >= bodyBegin { p.deferred = true }
+  try expect(mut p, ";")
+  var node = pair("def", params, body, name)
+  if not library or p.token != "eof" { v.push(mut node, try query(mut p, library)) }
+  node
+}
+
+fn grouped(mut p: Cursor) -> Value fails SyntaxError {
+  let expr = try query(mut p)
+  try expect(mut p, ")")
+  expr
+}
+
+fn objectKey(mut p: Cursor) -> Value fails SyntaxError {
+  if p.token == "\"" or p.token == "format" { return try quotedKey(mut p) }
+  if p.token == "ident" or keyword(p.token) {
+    let name = literal(v.str(p.text))
+    advance(mut p)
+    return name
+  }
+  if accept(mut p, "(") {
+    let first = p.begin
+    let key = try query(mut p)
+    let item = constant(key)
+    if item.kind != "string" and item.kind != "unknown" {
+      let detail = json.dump(item, "", false, false)
+      let message = "Cannot use " + item.kind + " (" + detail + ") as object key"
+      return Err(diagnostic(p, message, first, p.begin))
+    }
+    try expect(mut p, ")")
+    return key
+  }
+  if p.token == "eof" or p.token == "}" { return Err(expected(p, "")) }
+  let first = p.begin
+  while not (p.token in [":", "}", ",", "eof"]) { advance(mut p) }
+  Err(diagnostic(p, "May need parentheses around object key expression", first, p.begin))
+}
+
+fn objectPair(mut p: Cursor) -> Value fails SyntaxError {
+  if p.token == "loc" {
+    let item = locValue(p)
+    advance(mut p)
+    return pair("pair", literal(v.str("__loc__")), item)
+  }
+  if p.token == "binding" {
+    let first = p.begin
+    let end = p.pos
+    var variable = try identifier(mut p)
+    if accept(mut p, ":") {
+      let expr = try dictExpr(mut p)
+      let last = p.previousEnd
+      if len(p.targets) > 0 and skipReference(mut p, "$" + variable.text, first, last) {
+        variable = v.make("id")
+      }
+      return pair("pair", variable, expr)
+    }
+    if len(p.targets) > 0 and skipReference(mut p, "$" + variable.text, first, end) { variable = v.make("id") }
+    return pair("pair", literal(v.str(variable.text)), variable)
+  }
+  let computed = p.token == "("
+  let key = try objectKey(mut p)
+  if accept(mut p, ":") { return pair("pair", key, try dictExpr(mut p)) }
+  if computed { return Err(expected(p, "':'")) }
+  if key.kind != "literal" { return pair("pair", key, v.make("shorthand")) }
+  pair("pair", key, pair("index", v.make("id"), key))
+}
+
+fn objectExpr(mut p: Cursor) -> Value fails SyntaxError {
+  var obj = v.make("object")
+  while p.token != "}" {
+    v.push(mut obj, try objectPair(mut p))
+    if not accept(mut p, ",") { break }
+  }
+  try expect(mut p, "}")
+  obj
+}
+
+fn patternField(mut p: Cursor, mut obj: Value) fails SyntaxError {
+  if p.token == "binding" {
+    let variable = try identifier(mut p)
+    let key = literal(v.str(variable.text))
+    // {$x: [$y]} binds both the field and its destructured contents.
+    v.push(mut obj, pair("pair", key, variable))
+    if accept(mut p, ":") { v.push(mut obj, pair("pair", key, try pattern(mut p))) }
+  } else {
+    let key = try objectKey(mut p)
+    try expect(mut p, ":")
+    v.push(mut obj, pair("pair", key, try pattern(mut p)))
+  }
+}
+
+fn pattern(mut p: Cursor) -> Value fails SyntaxError {
+  if p.token == "binding" { return try identifier(mut p) }
+  if accept(mut p, "[") {
+    var items = v.make("array")
+    v.push(mut items, try pattern(mut p))
+    while accept(mut p, ",") { v.push(mut items, try pattern(mut p)) }
+    try expect(mut p, "]")
+    return items
+  }
+  if accept(mut p, "{") {
+    var obj = v.make("object")
+    try patternField(mut p, mut obj)
+    while accept(mut p, ",") { try patternField(mut p, mut obj) }
+    try expect(mut p, "}")
+    return obj
+  }
+  Err(expected(p, "BINDING or '[' or '{'"))
+}
+
+fn patterns(mut p: Cursor) -> Value fails SyntaxError {
+  var result = try pattern(mut p)
+  while accept(mut p, "?//") {
+    result = pair("binary", result, try pattern(mut p), "?//")
+  }
+  result
+}
+
+fn foldExpr(mut p: Cursor, kind: String) -> Value fails SyntaxError {
+  let first = p.begin
+  let source = try expression(mut p)
+  try expect(mut p, "as")
+  let binding = try patterns(mut p)
+  try expect(mut p, "(")
+  let initializer = p.begin
+  var node = pair(kind, source, binding)
+  v.push(mut node, try query(mut p))
+  if len(p.targets) > 0 { compileSecondFirst(mut p, first, initializer) }
+  try expect(mut p, ";")
+  v.push(mut node, try query(mut p))
+  if kind == "foreach" and accept(mut p, ";") { v.push(mut node, try query(mut p)) }
+  try expect(mut p, ")")
+  node
+}
+
+fn condition(mut p: Cursor, first: Nat) -> Value fails SyntaxError {
+  let test = try query(mut p)
+  if not accept(mut p, "then") { return Err(expected(p, "then or '|' or ','")) }
+  let nesting = p.nesting
+  match branches(mut p, test) {
+    Ok(node) => node
+    Err(reason) => {
+      if p.nesting != nesting or not reason.message.starts_with("syntax error,") { return Err(reason) }
+      let note = diagnostic(p, "Possibly unterminated 'if' statement", first, p.pos)
+      return Err(SyntaxError(errors(reason.message + "\njq: error: " + note.message, 2)))
+    }
+  }
+}
+
+fn branches(mut p: Cursor, test: Value) -> Value fails SyntaxError {
+  var node = pair("if", test, try query(mut p))
+  if accept(mut p, "elif") {
+    let next = try query(mut p)
+    if not accept(mut p, "then") { return Err(expected(p, "then or '|' or ','")) }
+    v.push(mut node, try branches(mut p, next))
+  } else {
+    if accept(mut p, "else") {
+      v.push(mut node, try query(mut p))
+      if not accept(mut p, "end") { return Err(expected(p, "end or '|' or ','")) }
+    } else {
+      v.push(mut node, v.make("id"))
+      if not accept(mut p, "end") { return Err(expected(p, "")) }
+    }
+  }
+  node
+}
+
+fn atom(mut p: Cursor) -> Value fails SyntaxError {
+  let token = p.token + ""
+  let text = p.text + ""
+  let first = p.begin
+  let end = p.pos
+  if token == "ident" {
+    let call = try functionCall(mut p)
+    if len(p.targets) > 0 {
+      let signature = text + "/" + len(call.items).to_string()
+      if p.first > first and not p.native.contains(" " + signature + " ") { p.deferred = true }
+      if skipReference(mut p, signature, first, end) { return v.make("id") }
+    }
+    return call
+  }
+  if token == "binding" {
+    let variable = try identifier(mut p)
+    if len(p.targets) > 0 and skipReference(mut p, "$" + text, first, end) { return v.make("id") }
+    return variable
+  }
+  if token == "loc" {
+    let item = locValue(p)
+    advance(mut p)
+    return item
+  }
+  if token == "\"" { return try stringExpr(mut p) }
+  if accept(mut p, "format") {
+    if p.token == "\"" { return try stringExpr(mut p, text) }
+    return v.make("call", text)
+  }
+  if token == "number" {
+    var pos = 0
+    let item = json.parse(text, mut pos)
+    if item.kind == "error" { return Err(problem(p, item.text)) }
+    advance(mut p)
+    return literal(item)
+  }
+  if accept(mut p, "field") { return pair("index", v.make("id"), literal(v.str(text))) }
+  if accept(mut p, ".") {
+    if p.token == "\"" or p.token == "format" {
+      return pair("index", v.make("id"), try quotedKey(mut p))
+    }
+    return v.make("id")
+  }
+  if accept(mut p, "..") { return v.make("recurse") }
+  if accept(mut p, "-") { return unary("neg", try term(mut p)) }
+  if accept(mut p, "(") { return try grouped(mut p) }
+  if accept(mut p, "[") {
+    if accept(mut p, "]") { return v.make("array") }
+    let node = unary("array", try query(mut p))
+    if not accept(mut p, "]") { return Err(expected(p, "'|' or ',' or ']'")) }
+    return node
+  }
+  if accept(mut p, "{") { return try objectExpr(mut p) }
+  if accept(mut p, "if") { return try condition(mut p, first) }
+  if accept(mut p, "reduce") or accept(mut p, "foreach") { return try foldExpr(mut p, token) }
+  if accept(mut p, "try") {
+    var node = unary("try", try term(mut p))
+    if accept(mut p, "catch") { v.push(mut node, try term(mut p)) }
+    return node
+  }
+  if accept(mut p, "break") {
+    let name = p.text + ""
+    let last = p.pos
+    try expect(mut p, "binding")
+    if len(p.targets) > 0 and skipReference(mut p, "$*label-" + name, first, last) { return v.make("id") }
+    return v.make("break", name)
+  }
+  if accept(mut p, "$") {
+    // Private $$$$var references in jq's builtin.jq read the same binding.
+    try expect(mut p, "$")
+    try expect(mut p, "$")
+    let name = p.text + ""
+    try expect(mut p, "binding")
+    return v.make("var", name)
+  }
+  if p.begin == 0 { return Err(expected(p, "end of file")) }
+  Err(expected(p, ""))
+}
+
+fn subscript(mut p: Cursor, base: Value, dotted: Bool, first: Nat) -> Value fails SyntaxError {
+  if accept(mut p, "]") { return unary("each", base) }
+  let keyBegin = p.begin
+  var lo = v.make("null")
+  if p.token != ":" { lo = try query(mut p) }
+  if not dotted and accept(mut p, ":") {
+    var node = pair("slice", base, lo)
+    if p.token != "]" or lo.kind == "null" { v.push(mut node, try query(mut p)) }
+    if len(p.targets) > 0 { compileSecondFirst(mut p, first, keyBegin) }
+    try expect(mut p, "]")
+    return node
+  }
+  if len(p.targets) > 0 { compileSecondFirst(mut p, first, keyBegin) }
+  try expect(mut p, "]")
+  pair("index", base, lo)
+}
+
+fn term(mut p: Cursor) -> Value fails SyntaxError {
+  let first = p.begin
+  var groupedTerm = p.token == "("
+  var result = try atom(mut p)
+  while true {
+    if p.token == "field" {
+      result = pair("index", result, literal(v.str(p.text)))
+      advance(mut p)
+    } else if accept(mut p, "[") {
+      result = try subscript(mut p, result, false, first)
+    } else if accept(mut p, ".") {
+      if accept(mut p, "[") {
+        result = try subscript(mut p, result, true, first)
+      } else {
+        result = pair("index", result, try quotedKey(mut p))
+      }
+    } else if accept(mut p, "?") {
+      // (.a.b)? catches the whole expression; .a.b? guards the last index.
+      if groupedTerm { result = unary("try", result) }
+      else { result = unary("optional", result) }
+    } else {
+      break
+    }
+    groupedTerm = false
+  }
+  result
+}
+
+fn precedence(op: String) -> Nat {
+  if op == "//" { return 1 }
+  if op in ["=", "|=", "+=", "-=", "*=", "/=", "%=", "//="] { return 2 }
+  if op == "or" { return 3 }
+  if op == "and" { return 4 }
+  if op in ["==", "!=", "<", ">", "<=", ">="] { return 5 }
+  if op == "+" or op == "-" { return 6 }
+  if op == "*" or op == "/" or op == "%" { return 7 }
+  0
+}
+
+fn expression(mut p: Cursor, minimum: Nat = 1) -> Value fails SyntaxError {
+  var result = try term(mut p)
+  var level = precedence(p.token)
+  while level >= minimum {
+    let op = p.token + ""
+    advance(mut p)
+    var next = level + 1
+    if op == "//" { next = level }
+    let rhs = try expression(mut p, next)
+    let kind = if level == 2 { "update" } else { "binary" }
+    result = pair(kind, result, rhs, op)
+    if (level == 2 or level == 5) and precedence(p.token) == level {
+      return Err(problem(p, "syntax error, unexpected '" + p.text + "'"))
+    }
+    level = precedence(p.token)
+  }
+  result
+}
+
+// Object values allow pipelines, but a comma begins the next field.
+fn dictExpr(mut p: Cursor) -> Value fails SyntaxError {
+  let left = try expression(mut p)
+  if accept(mut p, "|") { return pair("pipe", left, try dictExpr(mut p)) }
+  left
+}
+
+fn queryPart(mut p: Cursor, library: Bool) -> Value fails SyntaxError {
+  if accept(mut p, "def") { return try definition(mut p, library) }
+  if accept(mut p, "label") {
+    let name = p.text + ""
+    try expect(mut p, "binding")
+    try expect(mut p, "|")
+    return unary("label", try query(mut p), name)
+  }
+  let expr = try expression(mut p)
+  if not accept(mut p, "as") { return expr }
+  var node = pair("bind", expr, try patterns(mut p))
+  try expect(mut p, "|")
+  v.push(mut node, try query(mut p))
+  node
+}
+
+fn query(mut p: Cursor, library: Bool = false) -> Value fails SyntaxError {
+  var result = try queryPart(mut p, library)
+  while accept(mut p, ",") { result = pair("comma", result, try queryPart(mut p, false)) }
+  if accept(mut p, "|") { return pair("pipe", result, try query(mut p)) }
+  result
+}
+
+fn constantItems(expr: Value, mut items: Value) -> Bool {
+  if expr.kind == "comma" {
+    return constantItems(v.at(expr, 0), mut items) and constantItems(v.at(expr, 1), mut items)
+  }
+  let item = constant(expr)
+  if item.kind == "unknown" { return false }
+  v.push(mut items, item)
+  true
+}
+
+// Imports carry plain JSON metadata. In particular, a search path may be a
+// string or an array of strings; it must never execute a user filter.
+fn constant(expr: Value) -> Value {
+  if expr.kind == "literal" { return v.at(expr, 0) }
+  if expr.kind == "array" {
+    var items = v.make("array")
+    if len(expr.items) == 0 or constantItems(v.at(expr, 0), mut items) { return items }
+    return v.make("unknown")
+  }
+  if expr.kind == "binary" and expr.text == "+" {
+    let a = constant(v.at(expr, 0))
+    let b = constant(v.at(expr, 1))
+    if a.kind == "string" and b.kind == "string" { return v.str(a.text + b.text) }
+  }
+  if expr.kind != "object" { return v.make("unknown") }
+  var obj = v.make("object")
+  var i = 0
+  while i < len(expr.items) {
+    let field = v.at(expr, i)
+    let key = constant(v.at(field, 0))
+    let item = constant(v.at(field, 1))
+    if key.kind != "string" or item.kind == "unknown" { return v.make("unknown") }
+    v.put(mut obj, key.text, item)
+    i += 1
+  }
+  obj
+}
+
+fn metadata(mut p: Cursor) -> Value fails SyntaxError {
+  let first = p.begin
+  let meta = constant(try query(mut p))
+  if meta.kind == "unknown" {
+    return Err(diagnostic(p, "Module metadata must be constant", first, p.begin))
+  }
+  if meta.kind != "object" {
+    return Err(diagnostic(p, "Module metadata must be an object", first, p.begin))
+  }
+  try expect(mut p, ";")
+  meta
+}
+
+fn imports(mut p: Cursor) -> Value fails SyntaxError {
+  if p.token == "eof" { return v.make("null") }
+  if p.token != "import" and p.token != "include" { return try query(mut p, true) }
+  let kind = p.token + ""
+  advance(mut p)
+  let first = p.begin
+  let path = try quotedKey(mut p)
+  if path.kind != "literal" {
+    return Err(diagnostic(p, "Import path must be constant", first, p.begin))
+  }
+  var node = v.make(kind, v.at(path, 0).text)
+  if kind == "import" {
+    try expect(mut p, "as")
+    v.push(mut node, try identifier(mut p))
+  }
+  var meta = v.make("null")
+  if not accept(mut p, ";") { meta = try metadata(mut p) }
+  v.push(mut node, try imports(mut p))
+  if meta.kind == "object" { v.push(mut node, meta) }
+  node
+}
+
+fn program(mut p: Cursor, mut meta: Value) -> Value fails SyntaxError {
+  advance(mut p)
+  if accept(mut p, "module") { meta = try metadata(mut p) }
+  let tree = try imports(mut p)
+  if p.token != "eof" { return Err(expected(p, "end of file")) }
+  tree
+}
+
+export fn parseModule(s: String, mut meta: Value) -> Value {
+  var p = Cursor(s, 0, 0, "", "", {}, "")
+  meta = v.make("object")
+  match program(mut p, mut meta) {
+    Ok(tree) => tree
+    Err(reason) => v.make("error", reason.message)
+  }
+}
+
+export fn parse(s: String) -> Value {
+  var meta = v.make("null")
+  parseModule(s, mut meta)
+}

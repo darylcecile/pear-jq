@@ -1,0 +1,240 @@
+module value
+
+import std.builder as builder
+import std.data as data
+
+export class Value {
+  // JSON literals retain decimal precision. Numeric results use binary64.
+  construct(kind: String, text: String, items: Map[String, Value], computed: Bool = false, deep: Bool = false) {
+  }
+}
+
+export fn make(kind: String, text: String = "") -> Value {
+  Value(kind, text, {})
+}
+
+// This only selects the cleanup strategy. It does not limit nesting.
+export fn deepTree(depth: Nat) -> Bool {
+  depth >= 512
+}
+
+// Move a subtree between containers without copying its descendants.
+export fn owned(take item: Value) -> Value {
+  item
+}
+
+// Pear drops fields recursively. Detach child containers before each parent
+// leaves scope so releasing a deep tree uses a bounded call stack.
+export fn release(take root: Value) {
+  var pending: Map[Nat, Value] = {}
+  pending[0] = owned(take root)
+  var count = 1
+  while count > 0 {
+    count -= 1
+    var node = owned(take pending[count])
+    pending[count] = make("null")
+    for key in data.keys(node.items) {
+      if len(node.items[key].items) > 0 {
+        pending[count] = owned(take node.items[key])
+        node.items[key] = make("null")
+        count += 1
+      }
+    }
+  }
+}
+
+export fn str(s: String) -> Value {
+  make("string", s)
+}
+
+export fn num(n: Int) -> Value {
+  let text = match n {
+    0 => "0"
+    1 => "1"
+    - 1 => "-1"
+    _ => n.to_string()
+  }
+  Value("number", text, {}, true)
+}
+
+export fn flag(b: Bool) -> Value {
+  make("boolean", b.to_string())
+}
+
+export fn put(mut dest: Value, key: String, item: Value) {
+  data.put(mut dest.items, key, item)
+}
+
+export fn push(mut dest: Value, item: Value) {
+  let key = len(dest.items).to_string()
+  put(mut dest, key, item)
+}
+
+export fn get(v: Value, key: String) -> Value {
+  match data.get(v.items, key) {
+    Ok(item) => item
+    Err(_) => make("null")
+  }
+}
+
+export fn at(v: Value, i: Nat) -> Value {
+  get(v, i.to_string())
+}
+
+export fn truth(v: Value) -> Bool {
+  v.kind != "null" and (v.kind != "boolean" or v.text == "true")
+}
+
+export fn integer(v: Value) -> Int {
+  match v.text.to_int() {
+    Ok(n) => n
+    Err(_) => decimalInteger(v.text)
+  }
+}
+
+fn decimalExponent(bytes: Bytes, offset: Nat) -> Int fails data.DataError {
+  var i = offset
+  let negative = i < len(bytes) and bytes[i] == 45
+  if negative or (i < len(bytes) and bytes[i] == 43) {
+    i += 1
+  }
+  if i == len(bytes) {
+    return Err(data.DataError("missing exponent"))
+  }
+  var exponent = 0
+  while i < len(bytes) {
+    let digit = bytes[i]
+    if digit < 48 or digit > 57 {
+      return Err(data.DataError("invalid exponent"))
+    }
+    // Larger shifts already force overflow or zero for any mantissa this long.
+    if exponent < len(bytes) + 19 {
+      exponent = exponent * 10 + (digit - 48)
+    }
+    i += 1
+  }
+  if negative {
+    return -signed(exponent)
+  }
+  signed(exponent)
+}
+
+// Keep at most 19 significant digits in a Nat. The rest can only change
+// the decimal point or put the result outside the signed integer range.
+fn decimalInteger(text: String) -> Int {
+  let bytes = text.bytes()
+  let negative = text.starts_with("-")
+  var i = (negative or text.starts_with("+")).to_nat()
+  var digits = 0
+  var scale: Int = 0
+  var fraction = false
+  while i < len(bytes) {
+    let ch = bytes[i]
+    i += 1
+    if ch == 69 or ch == 101 {
+      match decimalExponent(bytes, i) {
+        Ok(exponent) => {
+          scale += exponent
+        }
+        Err(_) => {
+          return 0
+        }
+      }
+      break
+    }
+    if ch == 46 and not fraction {
+      fraction = true
+      continue
+    }
+    if ch < 48 or ch > 57 {
+      return 0
+    }
+    if fraction {
+      scale -= 1
+    }
+    if digits < 1_000_000_000_000_000_000 {
+      digits = digits * 10 + (ch - 48)
+    } else {
+      scale += 1
+    }
+  }
+  scaledInteger(digits, scale, negative)
+}
+
+fn scaledInteger(coefficient: Nat, power: Int, negative: Bool) -> Int {
+  if coefficient == 0 or power <= -19 {
+    return 0
+  }
+  var digits = coefficient
+  var scale = power
+  while scale < 0 {
+    digits /= 10
+    scale += 1
+  }
+  while scale > 0 and digits < 1_000_000_000_000_000_000 {
+    digits *= 10
+    scale -= 1
+  }
+  if scale > 0 or digits > 9223372036854775807 {
+    if negative {
+      return - 9223372036854775808
+    }
+    return 9223372036854775807
+  }
+  if negative {
+    return -signed(digits)
+  }
+  signed(digits)
+}
+
+export fn nat(n: Int) -> Nat {
+  match n.to_nat() {
+    Ok(i) => i
+    Err(_) => 0
+  }
+}
+
+export fn signed(n: Nat) -> Int {
+  let maximum: Int = 9223372036854775807
+  match n.to_int() {
+    Ok(i) => i
+    Err(_) => maximum
+  }
+}
+
+export fn slice(s: String, begin: Nat, end: Nat) -> String {
+  let size = len(s)
+  if begin >= end or begin >= size {
+    return ""
+  }
+  if begin == 0 and end >= size {
+    return s + ""
+  }
+  let stop = end.min(size)
+  if stop - begin <= 32 {
+    return shortSlice(s, begin, stop)
+  }
+  var result = builder.create()
+  var i = begin
+  while i < stop {
+    let next = (i + 32).min(stop)
+    builder.append(mut result, shortSlice(s, i, next))
+    i = next
+  }
+  // Only complete Unicode scalars were appended.
+  match builder.to_text(result) {
+    Ok(text) => text
+    Err(_) => ""
+  }
+}
+
+// Batch short runs; each builder append crosses the runtime boundary.
+fn shortSlice(s: String, begin: Nat, end: Nat) -> String {
+  var text = ""
+  var i = begin
+  while i < end {
+    text = text + s[i]
+    i += 1
+  }
+  text
+}

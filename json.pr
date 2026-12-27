@@ -1,0 +1,754 @@
+module json
+
+import std.builder as builder
+import std.data as data
+import std.json as native
+import std.regex as regex
+import value as v
+import value.{ Value }
+
+export fn character(cp: Nat) -> String {
+  match String.from_codepoint(cp) {
+    Ok(c) => c
+    Err(_) => "\u{fffd}"
+  }
+}
+
+export fn codepoint(s: String) -> Nat {
+  match s.codepoint_at(0) {
+    Ok(cp) => cp
+    Err(_) => 0
+  }
+}
+
+fn hex4(s: String, pos: Nat) -> Nat {
+  if pos + 4 > len(s) {
+    return 65536
+  }
+  var n = 0
+  var i = pos
+  repeat 4 {
+    let c = s[i]
+    if c == "\"" {
+      return 65536
+    }
+    let digit = codepoint(c)
+    n *= 16
+    if 48 <= digit <= 57 {
+      n += digit - 48
+    } else if 65 <= digit <= 70 {
+      n += digit - 55
+    } else if 97 <= digit <= 102 {
+      n += digit - 87
+    } else {
+      return 65537
+    }
+    i += 1
+  }
+  n
+}
+
+fn escaped(s: String, mut pos: Nat) -> Value {
+  let c = s[pos]
+  pos += 1
+  if c in "\\\"/" {
+    return v.str(c)
+  }
+  if c == "b" {
+    return v.str("\u{8}")
+  }
+  if c == "f" {
+    return v.str("\u{c}")
+  }
+  if c == "n" {
+    return v.str("\n")
+  }
+  if c == "r" {
+    return v.str("\r")
+  }
+  if c == "t" {
+    return v.str("\t")
+  }
+  if c != "u" {
+    return v.make("error", "Invalid escape")
+  }
+  let high = hex4(s, pos)
+  if high == 65536 {
+    return v.make("error", "Invalid \\uXXXX escape")
+  }
+  if high > 65536 {
+    return v.make("error", "Invalid characters in \\uXXXX escape")
+  }
+  pos += 4
+  if high < 55296 or high > 56319 {
+    return v.str(character(high))
+  }
+  let invalid = "Invalid \\uXXXX\\uXXXX surrogate pair escape"
+  if pos + 6 > len(s) or s[pos] != "\\" or s[pos + 1] != "u" {
+    return v.make("error", invalid)
+  }
+  let low = hex4(s, pos + 2)
+  if low < 56320 or low > 57343 {
+    return v.make("error", invalid)
+  }
+  pos += 6
+  v.str(character(65536 + (high - 55296) * 1024 + (low - 56320)))
+}
+
+fn readString(s: String, mut pos: Nat) -> Value {
+  pos += 1
+  var text = builder.create()
+  var error = ""
+  while pos < len(s) {
+    let c = s[pos]
+    pos += 1
+    if c == "\"" {
+      if error != "" {
+        return v.make("error", error)
+      }
+      return match builder.to_text(text) {
+        Ok(value) => v.str(value)
+        Err(e) => v.make("error", e.message)
+      }
+    }
+    if c == "\\" {
+      if pos == len(s) {
+        break
+      }
+      let part = escaped(s, mut pos)
+      if part.kind == "error" {
+        if error == "" {
+          error = part.text
+        }
+      } else {
+        builder.append(mut text, part.text)
+      }
+    } else if c < " " {
+      if error == "" {
+        error = "Invalid string: control characters from U+0000 through U+001F must be escaped"
+      }
+    } else {
+      builder.append(mut text, c)
+    }
+  }
+  v.make("error", "Unfinished string at EOF")
+}
+
+fn invalidNumber() -> Value {
+  v.make("error", "Invalid numeric literal")
+}
+
+fn specialNumber(s: String, sign: String) -> Value {
+  let name = s.to_ascii_lowercase()
+  if name == "inf" or name == "infinity" {
+    return v.make("number", sign + "Infinity")
+  }
+  if not (name.starts_with("nan") or name.starts_with("snan")) {
+    return invalidNumber()
+  }
+  var i = if name.starts_with("s") {
+    4
+  } else {
+    3
+  }
+  while i < len(name) {
+    if name[i] != "0" {
+      return invalidNumber()
+    }
+    i += 1
+  }
+  v.make("number", "NaN")
+}
+
+// decNumber keeps the precision of the coefficient, including trailing zeros.
+// Its plain notation includes adjusted exponents down to -6.
+fn formatDecimal(sign: String, digits: String, scale: Int) -> Value {
+  let exponent = scale + v.signed(len(digits)) - 1
+  if exponent > 999999999 {
+    if digits == "0" {
+      return v.make("number", sign + "0E+999999999")
+    }
+    return v.make("number", sign + "Infinity")
+  }
+  if scale < -1147483646 {
+    return roundTiny(sign, digits, v.nat(-1147483646 - scale))
+  }
+  if scale == 0 {
+    return v.make("number", sign + digits)
+  }
+  if scale > 0 or exponent < -6 {
+    var result = sign + digits[0]
+    if len(digits) > 1 {
+      result += "." + v.slice(digits, 1, len(digits))
+    }
+    if exponent > 0 {
+      result += "E+"
+    } else {
+      result += "E"
+    }
+    return v.make("number", result + exponent.to_string())
+  }
+  if exponent < 0 {
+    var result = sign + "0."
+    repeat v.nat(-1 - exponent) {
+      result += "0"
+    }
+    return v.make("number", result + digits)
+  }
+  let point = v.nat(exponent + 1)
+  v.make("number", sign + v.slice(digits, 0, point) + "." + v.slice(digits, point, len(digits)))
+}
+
+fn roundTiny(sign: String, digits: String, drop: Nat) -> Value {
+  if drop > len(digits) {
+    return v.make("number", sign + "0E-1147483646")
+  }
+  let end = len(digits) - drop
+  var kept = v.slice(digits, 0, end)
+  if digits[end] in "56789" {
+    var i = end
+    while i > 0 and digits[i - 1] == "9" {
+      i -= 1
+    }
+    if i == 0 {
+      kept = "1"
+    } else {
+      kept = v.slice(digits, 0, i - 1) + character(codepoint(digits[i - 1]) + 1)
+    }
+    repeat end - i {
+      kept += "0"
+    }
+  }
+  if kept == "" {
+    kept = "0"
+  }
+  formatDecimal(sign, kept, -1147483646)
+}
+
+fn number(s: String) -> Value {
+  var i = 0
+  let sign = if s[0] == "-" {
+    "-"
+  } else {
+    ""
+  }
+  if s[0] in "+-" {
+    i += 1
+  }
+  if i < len(s) and s[i] in "iInNsS" {
+    return specialNumber(v.slice(s, i, len(s)), sign)
+  }
+  let begin = i
+  var first = len(s)
+  var seen = false
+  var decimal = false
+  var scale: Int = 0
+  while i < len(s) {
+    let c = s[i]
+    if c == "." and not decimal {
+      decimal = true
+    } else if c in "0123456789" {
+      seen = true
+      if decimal {
+        scale -= 1
+      }
+      if c != "0" and first == len(s) {
+        first = i
+      }
+    } else {
+      break
+    }
+    i += 1
+  }
+  if not seen {
+    return invalidNumber()
+  }
+  if i == len(s) and not decimal and s[0] != "+" and (first == begin or i == begin + 1) {
+    return v.make("number", s)
+  }
+  var digits = if first == len(s) {
+    "0"
+  } else {
+    v.slice(s, first, i)
+  }
+  if decimal {
+    digits = digits.replace(".", "")
+  }
+  if i < len(s) {
+    if not (s[i] in "eE") {
+      return invalidNumber()
+    }
+    i += 1
+    let negative = i < len(s) and s[i] == "-"
+    if i < len(s) and s[i] in "+-" {
+      i += 1
+    }
+    if i == len(s) {
+      return invalidNumber()
+    }
+    var exponent: Int = 0
+    while i < len(s) {
+      if not (s[i] in "0123456789") {
+        return invalidNumber()
+      }
+      if exponent < 2000000000 {
+        exponent = exponent * 10 + v.signed(codepoint(s[i]) - 48)
+      }
+      i += 1
+    }
+    if negative {
+      scale -= exponent
+    } else {
+      scale += exponent
+    }
+  }
+  formatDecimal(sign, digits, scale)
+}
+
+fn literal(s: String, mut pos: Nat) -> Value {
+  let begin = pos
+  var token = ""
+  var integer = s[pos] in "123456789"
+  while pos < len(s) {
+    let c = s[pos]
+    if c in " \t\r\n\"[]{}:," {
+      break
+    }
+    if integer and not (c in "0123456789") {
+      integer = false
+    }
+    // Short tokens cost less to join directly than to allocate a builder.
+    if len(token) == 32 {
+      while pos < len(s) and not (s[pos] in " \t\r\n\"[]{}:,") {
+        pos += 1
+      }
+      token = v.slice(s, begin, pos)
+      integer = false
+      break
+    }
+    token = token + c
+    pos += 1
+  }
+  if integer or token == "0" {
+    return v.make("number", token)
+  }
+  if token == "true" or token == "false" {
+    return v.make("boolean", token)
+  }
+  if token == "null" {
+    return v.make("null")
+  }
+  if token.starts_with("'") {
+    return v.make("error", "Invalid string literal; expected \", but got '")
+  }
+  if token[0] in "tf" or token.starts_with("nu") {
+    return v.make("error", "Invalid literal")
+  }
+  number(token)
+}
+
+fn space(s: String, mut pos: Nat) {
+  while pos < len(s) and s[pos] in " \t\r\n" {
+    pos += 1
+  }
+}
+
+fn unexpected(c: String) -> Value {
+  if c == "," {
+    return v.make("error", "Expected value before ','")
+  }
+  if c == ":" {
+    return v.make("error", "Expected string key before ':'")
+  }
+  v.make("error", "Unmatched '" + c + "'")
+}
+
+// jq diagnoses adjacent literals only after the second token has been read.
+fn missingSeparator(s: String, mut pos: Nat) -> Value {
+  let message = "Expected separator between values"
+  if s[pos] == "\"" {
+    let item = readString(s, mut pos)
+    if item.kind == "error" {
+      return item
+    }
+    return v.make("error", message)
+  }
+  let item = literal(s, mut pos)
+  let reason = if item.kind == "error" {
+    item.text
+  } else {
+    message
+  }
+  if pos == len(s) {
+    return v.make("error", reason + " at EOF")
+  }
+  pos += 1
+  v.make("error", reason)
+}
+
+fn scalar(s: String, mut pos: Nat, depth: Nat) -> Value {
+  if s[pos] == "\"" {
+    return readString(s, mut pos)
+  }
+  let item = literal(s, mut pos)
+  if item.kind == "error" {
+    if pos == len(s) {
+      return v.make("error", item.text + " at EOF")
+    }
+    pos += 1
+  } else if depth == 0 and pos < len(s) and s[pos] in "}],:" {
+    pos += 1
+    return unexpected(s[pos - 1])
+  }
+  item
+}
+
+// Split once at quote boundaries for plain strings. Escapes, control characters
+// and partial input still go through the full string decoder and diagnostics.
+fn plainStrings(s: String, pos: Nat) -> List[String] {
+  if pos != 0 or not ("\"" in s) or "\\" in s {
+    return []
+  }
+  match regex.compile("[\0-\u{1f}]") {
+    Ok(controls) => {
+      if regex.is_match(controls, s.trim()) {
+        return []
+      }
+    }
+    Err(_) => {
+      return []
+    }
+  }
+  match s.split("\"") {
+    Ok(parts) => parts
+    Err(_) => []
+  }
+}
+
+// An error can leave completed subtrees in the unfinished document.
+fn abandon(take stack: Map[Nat, Value], issue: Value) -> Value {
+  if v.deepTree(len(stack)) {
+    for key in data.keys(stack) {
+      if len(stack[key].items) > 0 {
+        v.release(take stack[key])
+        stack[key] = v.make("none")
+      }
+    }
+  }
+  issue with {}
+}
+
+// Open containers and pending object keys each consume one stack entry in jq.
+// A completed value stays in the next slot until its separator is known.
+fn document(s: String, mut pos: Nat) -> Value {
+  var stack: Map[Nat, Value] = {}
+  let parts = plainStrings(s, pos)
+  var part = 1
+  var depth = 0
+  var pending = false
+  while pos < len(s) {
+    let c = s[pos]
+    if c in " \t\r\n" {
+      pos += 1
+      continue
+    }
+    if c in "[{" {
+      pos += 1
+      if depth >= 10000 {
+        return abandon(take stack, v.make("error", "Exceeds depth limit for parsing"))
+      }
+      if pending {
+        return abandon(take stack, v.make("error", "Expected separator between values"))
+      }
+      let kind = if c == "[" {
+        "array"
+      } else {
+        "object"
+      }
+      stack[depth] = v.make(kind)
+      depth += 1
+      continue
+    }
+    if not (c in ":,}]") {
+      if pending {
+        return abandon(take stack, missingSeparator(s, mut pos))
+      }
+      let item = if c == "\"" and part + 1 < len(parts) {
+        let text = parts[part]
+        pos += len(text) + 2
+        part += 2
+        Value("string", text, {})
+      } else {
+        scalar(s, mut pos, depth)
+      }
+      if depth == 0 {
+        return item
+      }
+      if item.kind == "error" {
+        return abandon(take stack, item)
+      }
+      stack[depth] = v.owned(take item)
+      if c == "\"" and pos < len(s) and s[pos] == ":" and stack[depth - 1].kind == "object" {
+        depth += 1
+        pos += 1
+      } else {
+        pending = true
+      }
+      continue
+    }
+    pos += 1
+    if depth == 0 {
+      return unexpected(c)
+    }
+    let top = stack[depth - 1].kind + ""
+    if c == ":" {
+      if not pending {
+        return abandon(take stack, unexpected(c))
+      }
+      if top != "object" {
+        return abandon(take stack, v.make("error", "':' not as part of an object"))
+      }
+      if stack[depth].kind != "string" {
+        return abandon(take stack, v.make("error", "Object keys must be strings"))
+      }
+      depth += 1
+      pending = false
+      continue
+    }
+    if c == "]" and top != "array" {
+      return abandon(take stack, unexpected(c))
+    }
+    if pending {
+      if top == "object" or (c == "}" and top != "string") {
+        return abandon(take stack, v.make("error", "Objects must consist of key:value pairs"))
+      }
+      let child = v.owned(take stack[depth])
+      stack[depth] = Value("none", "", {})
+      var key = ""
+      if top == "string" {
+        depth -= 1
+        key = stack[depth].text + ""
+        // Replacing a duplicate key also releases its previous value.
+        if v.deepTree(len(stack)) and key in stack[depth - 1].items {
+          v.release(take stack[depth - 1].items[key])
+        }
+      } else {
+        key = len(stack[depth - 1].items).to_string()
+      }
+      stack[depth - 1].items[key] = v.owned(take child)
+    } else {
+      if c == "," or (c == "}" and top != "object") {
+        return abandon(take stack, unexpected(c))
+      }
+      if len(stack[depth - 1].items) != 0 {
+        if c == "}" {
+          return abandon(take stack, v.make("error", "Expected another key-value pair"))
+        }
+        return abandon(take stack, v.make("error", "Expected another array element"))
+      }
+    }
+    pending = c != ","
+    if pending {
+      depth -= 1
+      if depth == 0 {
+        // Closed entries stay in the stack, so its size records peak depth.
+        if v.deepTree(len(stack)) {
+          stack[0].deep = true
+        }
+        return v.owned(take stack[0])
+      }
+    }
+  }
+  abandon(take stack, v.make("error", "Unfinished JSON term at EOF"))
+}
+
+export fn parse(s: String, mut pos: Nat) -> Value {
+  let bom = s.starts_with("\u{feff}")
+  if pos == 0 and bom {
+    pos += 1
+  }
+  space(s, mut pos)
+  if pos >= len(s) {
+    return v.make("eof")
+  }
+  let item = document(s, mut pos)
+  if item.kind != "error" {
+    return item
+  }
+  // jq's error columns count UTF-8 bytes; Pear string indices count scalars.
+  var line = 1
+  var column = 0
+  var i = bom.to_nat()
+  while i < pos {
+    if s[i] == "\n" {
+      line += 1
+      column = 0
+    } else {
+      column += len(s[i].bytes())
+    }
+    i += 1
+  }
+  v.make("error", item.text + " at line " + line.to_string() + ", column " + column.to_string())
+}
+
+fn unicodeEscape(n: Nat) -> String {
+  let hex = "0123456789abcdef"
+  "\\u" + hex[n / 4096] + hex[n / 256 % 16] + hex[n / 16 % 16] + hex[n % 16]
+}
+
+fn escape(c: String) -> String {
+  if c == "\"" or c == "\\" {
+    return "\\" + c
+  }
+  if c == "\u{8}" {
+    return "\\b"
+  }
+  if c == "\u{c}" {
+    return "\\f"
+  }
+  if c == "\n" {
+    return "\\n"
+  }
+  if c == "\r" {
+    return "\\r"
+  }
+  if c == "\t" {
+    return "\\t"
+  }
+  let n = codepoint(c)
+  if n < 65536 {
+    return unicodeEscape(n)
+  }
+  let pair = n - 65536
+  unicodeEscape(55296 + pair / 1024) + unicodeEscape(56320 + pair % 1024)
+}
+
+export fn quote(s: String, ascii: Bool) -> String {
+  // std.json spells backspace and form feed as \u escapes and leaves DEL raw.
+  if not ("\u{8}" in s or "\u{c}" in s or "\u{7f}" in s) and (not ascii or len(s) == len(s.bytes())) {
+    match native.stringify(native.from_string(s)) {
+      Ok(text) => {
+        return text
+      }
+      Err(_) => {
+      }
+    }
+  }
+  var result = builder.create()
+  builder.append(mut result, "\"")
+  for c in s {
+    if c == "\"" or c == "\\" or c < " " or c == "\u{7f}" or (ascii and c > "~") {
+      builder.append(mut result, escape(c))
+    } else {
+      builder.append(mut result, c)
+    }
+  }
+  builder.append(mut result, "\"")
+  finish(result)
+}
+
+// These builders only receive valid Strings, never arbitrary bytes.
+fn finish(result: builder.Builder) -> String {
+  match builder.to_text(result) {
+    Ok(text) => text
+    Err(_) => "null"
+  }
+}
+
+fn scalarText(x: Value, ascii: Bool) -> String {
+  if x.kind == "string" {
+    return quote(x.text, ascii)
+  }
+  if x.kind == "boolean" {
+    return x.text + ""
+  }
+  if x.kind == "number" {
+    if x.text == "NaN" {
+      return "null"
+    }
+    if x.text == "Infinity" {
+      return "1.7976931348623157e+308"
+    }
+    if x.text == "-Infinity" {
+      return "-1.7976931348623157e+308"
+    }
+    return x.text + ""
+  }
+  "null"
+}
+
+// Batch short writes across levels. Passing the same buffer down the tree
+// avoids copying each rendered subtree back into its parent.
+fn render(mut result: builder.Builder, mut chunk: String, x: Value, indent: String, sorted: Bool, ascii: Bool, prefix: String, depth: Nat) {
+  if len(chunk) >= 1024 {
+    builder.append(mut result, chunk)
+    chunk = ""
+  }
+  if depth > 10000 {
+    chunk += "<skipped: too deep>"
+    return
+  }
+  let object = x.kind == "object"
+  if not object and x.kind != "array" {
+    chunk += scalarText(x, ascii)
+    return
+  }
+  let open = if object {
+    "{"
+  } else {
+    "["
+  }
+  let close = if object {
+    "}"
+  } else {
+    "]"
+  }
+  chunk += open
+  let next = if indent == "" {
+    ""
+  } else {
+    prefix + indent
+  }
+  let colon = if indent == "" {
+    ":"
+  } else {
+    ": "
+  }
+  var keys = data.keys(x.items)
+  if object and sorted {
+    keys = data.sort(keys)
+  }
+  var first = true
+  for key in keys {
+    if not first {
+      chunk += ","
+    }
+    first = false
+    if indent != "" {
+      chunk += next
+    }
+    if object {
+      chunk += quote(key, ascii) + colon
+    }
+    render(mut result, mut chunk, x.items[key], indent, sorted, ascii, next, depth + 1)
+  }
+  if len(chunk) >= 1024 {
+    builder.append(mut result, chunk)
+    chunk = ""
+  }
+  if not first and indent != "" {
+    chunk = chunk + prefix
+  }
+  chunk += close
+}
+
+export fn dump(x: Value, indent: String, sorted: Bool, ascii: Bool) -> String {
+  if x.kind != "array" and x.kind != "object" {
+    return scalarText(x, ascii)
+  }
+  var result = builder.create()
+  var chunk = ""
+  render(mut result, mut chunk, x, indent, sorted, ascii, "\n", 0)
+  builder.append(mut result, chunk)
+  finish(result)
+}

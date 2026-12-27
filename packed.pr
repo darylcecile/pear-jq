@@ -1,0 +1,124 @@
+module packed
+
+import std.data as data
+import std.json as native
+import std.regex as regex
+import json as json
+import value as v
+import value.{Value}
+
+// A literal prefix lets Pear skip to each potential exponent. Each reader
+// owns its pattern; the byte scan below also works if compilation fails.
+fn pattern() -> List[regex.Regex] fails regex.RegexError {
+  [try regex.compile("e[-+0-9]")]
+}
+
+export fn exponent() -> List[regex.Regex] {
+  match pattern() {
+    Ok(rules) => rules
+    Err(_) => []
+  }
+}
+
+fn numericMarker(text: String, rules: List[regex.Regex]) -> Bool {
+  if "." in text or ("-" in text and "-0" in text) { return true }
+  if len(rules) == 0 { return "e" in text or "E" in text }
+  if "E" in text { return regex.is_match(rules[0], text.to_ascii_lowercase()) }
+  "e" in text and regex.is_match(rules[0], text)
+}
+
+// std.json normalizes negative zero and reads decimal literals as binary64.
+// Check ambiguous markers in quoted strings (dates, paths, etc.) only as needed.
+export fn eligible(text: String, rules: List[regex.Regex] = exponent()) -> Bool {
+  if not numericMarker(text, rules) { return true }
+  if not ("\"" in text) { return false }
+  let bytes = text.bytes()
+  var i = 0
+  var quoted = false
+  while i < len(bytes) {
+    let c = bytes[i]
+    i += 1
+    if c == 34 { quoted = not quoted }
+    else if quoted {
+      if c == 92 { i += 1 }
+    } else if c == 46 or (c == 45 and i < len(bytes) and bytes[i] == 48) {
+      return false
+    } else if (c == 69 or c == 101) and i >= 2 and 48 <= bytes[i - 2] <= 57 {
+      return false
+    }
+  }
+  true
+}
+
+fn convert(doc: native.Value, depth: Nat, fromInput: Bool) -> Value {
+  let kind = doc.kind()
+  if kind == "null" { return v.make("null") }
+  if kind == "bool" {
+    return match doc.as_bool() {
+      Ok(b) => v.flag(b)
+      Err(e) => v.make("error", e.message)
+    }
+  }
+  if kind == "string" {
+    return match doc.as_string() {
+      Ok(s) => v.str(s)
+      Err(e) => v.make("error", e.message)
+    }
+  }
+  if kind == "int" {
+    match doc.as_int() {
+      Ok(n) => { return v.make("number", n.to_string()) }
+      Err(_) => {}
+    }
+    // std.json also accepts unsigned integers above the signed Int range.
+    return match native.stringify(doc) {
+      Ok(s) => v.make("number", s)
+      Err(e) => v.make("error", e.message)
+    }
+  }
+  // as_list and as_map copy their entire subtree. Bound the number of copies
+  // per node. For VM results there is no original text, so decode the subtree
+  // once it fits the standard writer's depth limit.
+  if depth >= 4 {
+    if fromInput { return v.make("error", "nested input") }
+    match native.stringify(doc) {
+      Ok(text) => {
+        var pos = 0
+        return json.parse(text, mut pos)
+      }
+      Err(_) => {}
+    }
+  }
+  if kind == "list" {
+    let items = match doc.as_list() {
+      Ok(list) => list
+      Err(e) => { return v.make("error", e.message) }
+    }
+    var result = v.make("array")
+    for item in items {
+      let child = convert(item, depth + 1, fromInput)
+      if child.kind == "error" { return child }
+      let key = len(result.items).to_string()
+      result.items[key] = v.owned(take child)
+    }
+    return result
+  }
+  let fields = match doc.as_map() {
+    Ok(map) => map
+    Err(e) => { return v.make("error", e.message) }
+  }
+  var result = v.make("object")
+  for key in data.keys(fields) {
+    let child = convert(fields[key], depth + 1, fromInput)
+    if child.kind == "error" { return child }
+    result.items[key] = v.owned(take child)
+  }
+  result
+}
+
+export fn expand(doc: native.Value, original: String = "") -> Value {
+  let item = convert(doc, 0, original != "")
+  if item.kind != "error" or original == "" { return item }
+  var pos = 0
+  json.parse(original, mut pos)
+}

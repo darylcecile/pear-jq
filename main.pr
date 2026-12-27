@@ -1,0 +1,138 @@
+import std.cli as cli
+import std.files.{Files}
+import std.json as native
+import value as v
+import value.{Value}
+import options as options
+import options.{Options}
+import usage as usage
+import parser as parser
+import modules as modules
+import validate as validate
+import suite as suite
+import engine as engine
+import ordering as ordering
+import vm as vm
+import packed as packed
+import input as input
+import input.{Reader}
+import session as session
+import session.{Session}
+import output as output
+import output.{Outcome}
+
+fn context(o: Options) -> Session {
+  var ctx = v.make("object")
+  v.put(mut ctx, "origin", v.str(o.origin))
+  v.put(mut ctx, "dirs", o.dirs)
+  v.put(mut ctx, "filename", v.make("null"))
+  v.put(mut ctx, "line", v.num(0))
+  let reader = Reader()
+  let result = Outcome()
+  Session(ctx, take reader, o, take result, true)
+}
+
+// Only advance past rows handled by the VM. The normal reader must see the
+// first unsupported row in full, including any continuation on the next line.
+fn run_batch(program: vm.Program, mut ctx: Session) -> Bool {
+  let end = session.batchEnd(ctx)
+  var i = ctx.reader.src.index
+  while i < end and not ctx.result.stop {
+    let text = ctx.reader.src.lines[i]
+    if program.projection {
+      match vm.project(program, text, ctx.reader.exponent, mut ctx.result, ctx.options) {
+        Ok(_) => { i += 1; continue }
+        Err(_) => { break }
+      }
+    }
+    if not packed.eligible(text, ctx.reader.exponent) { break }
+    match native.parse(text) {
+      Ok(doc) => {
+        if not vm.apply(program, doc, mut ctx.result, ctx.options) { break }
+        i += 1
+      }
+      Err(_) => { break }
+    }
+  }
+  if i == ctx.reader.src.index { return false }
+  session.advance(mut ctx, i)
+  if not ctx.result.stop { ctx.result.code = 0 }
+  true
+}
+
+// The outer loop and input/inputs consume the same reader on demand.
+fn run_filter(tree: Value, vars: Value, o: Options) -> Nat uses Files {
+  var ctx = context(o)
+  let program = vm.compile(tree, ctx.options)
+  let ordinarySlurp = o.slurp and not o.null_input and not o.raw_input and not o.seq and not o.stream
+  let compact = ordinarySlurp and engine.planSlurp(tree, vars, mut ctx.reader.order)
+  while not ctx.result.stop and not ctx.result.open_failed {
+    if program.enabled and not ctx.options.null_input and run_batch(program, mut ctx) { continue }
+    var x = if ctx.options.null_input { v.make("null") } else {
+      session.read(mut ctx, explicit: false, packedInput: program.enabled or compact)
+    }
+    if x.kind == "eof" { break }
+    ctx.result.code = 0
+    if x.kind == "packed" {
+      if vm.apply(program, ctx.reader.document, mut ctx.result, ctx.options) { continue }
+      session.syncPosition(mut ctx)
+      x = input.expand(ctx.reader)
+    }
+    if x.kind == "packedArray" {
+      let ready = ordering.load(mut ctx.reader.order, mut ctx.reader.keys)
+      ctx.reader.keys = ordering.Keys()
+      if not ready { x = input.expandRows(mut ctx.reader.order) }
+    }
+    if x.kind == "error" {
+      ctx.result.code = 5
+      output.diagnostic(mut ctx.result, "jq: parse error: " + x.text + "\n")
+      break
+    }
+    // A failed input can emit values, but only a completed evaluation sets -e.
+    let previous = ctx.result.last
+    let status = if x.kind == "packedArray" {
+      let order = ordering.own(take ctx.reader.order)
+      ctx.reader.order = ordering.Order()
+      engine.executeSlurp(tree, order, vars, mut ctx)
+    } else {
+      engine.execute(tree, x, vars, mut ctx)
+    }
+    output.process(mut ctx.result, status, ctx.data, ctx.options)
+    if ctx.result.code != 0 and not ctx.result.stop { ctx.result.last = previous }
+    if x.deep { v.release(take x) }
+    if ctx.options.null_input { break }
+  }
+  if not output.flush(mut ctx.result) { return 2 }
+  if ctx.result.open_failed { return 2 }
+  // An empty evaluation leaves the status of the last output in force.
+  if o.exit_status and ctx.result.code == 0 and not ctx.result.stop { ctx.result.code = ctx.result.last }
+  output.finish(ctx.result.code)
+}
+
+fn compile_error(issue: Value) -> Nat {
+  var text = issue.text + ""
+  if not text.starts_with("jq: error:") { text = "jq: error: " + text }
+  if not text.ends_with("\n") { text += "\n" }
+  if not text.contains(" compile error") { text += "jq: 1 compile error\n" }
+  output.finish(3, text)
+}
+
+fn execute(o: Options) -> Nat uses Files {
+  if o.warning != "" and output.finish(0, o.warning) != 0 { return 2 }
+  if o.action == "error" { return output.finish(2, o.message) }
+  if o.action == "help" { return output.info(usage.help()) }
+  if o.action == "version" { return output.info("jq-" + usage.version() + "\n") }
+  if o.action == "build" { return output.info(usage.configuration() + "\n") }
+  if o.action == "tests" { return suite.run(o.files, o.dirs) }
+  let ast = parser.parse(o.program)
+  if ast.kind == "error" { return compile_error(ast) }
+  let tree = modules.resolve(ast, o.origin, o.dirs)
+  if tree.kind == "error" { return compile_error(tree) }
+  let vars = options.bindings(o)
+  let issue = validate.check(tree, vars, o.program)
+  if issue.kind == "error" { return compile_error(issue) }
+  run_filter(tree, vars, o)
+}
+
+let opts = options.parse(cli.args())
+try cli.set_exit_code(execute(opts))

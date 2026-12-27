@@ -1,0 +1,92 @@
+module session
+
+import std.files.{Files}
+import value as v
+import value.{Value}
+import input as input
+import input.{Reader}
+import options.{Options}
+import output as output
+import output.{Outcome}
+
+export class Session {
+  construct(data: Value, take reader: Reader, options: Options, take result: Outcome, live: Bool) {}
+}
+
+export fn offline(data: Value) -> Session {
+  let reader = Reader()
+  let result = Outcome()
+  Session(data, take reader, Options(), take result, false)
+}
+
+// A live session starts with a null filename and a numeric line counter.
+export fn syncPosition(mut ctx: Session) {
+  if ctx.reader.src.filename == "" { return }
+  if ctx.data.items["filename"].text != ctx.reader.src.filename {
+    ctx.data.items["filename"] = v.str(ctx.reader.src.filename)
+  }
+  ctx.data.items["line"].text = ctx.reader.src.line.to_string()
+}
+
+// Only consume complete lines already in memory. The last fragment may
+// continue in the next read, even when the current chunk ends in a newline.
+export fn batchEnd(ctx: Session) -> Nat {
+  let begin = ctx.reader.src.index
+  let size = len(ctx.reader.src.lines)
+  if size <= begin + 1 or not ctx.live or ctx.result.stop or ctx.result.open_failed { return begin }
+  if ctx.options.unbuffered or ctx.options.raw_input or ctx.options.stream or ctx.options.slurp or ctx.options.seq { return begin }
+  if ctx.reader.eof or not ctx.reader.text.ends_with("\n") { return begin }
+  // The jq parser stops after the value. Leave any further document or
+  // invalid character on this line for the reader at its original position.
+  var pos = ctx.reader.pos
+  let end = len(ctx.reader.text)
+  while pos < end {
+    if not (ctx.reader.text[pos] in " \t\r\n") { return begin }
+    pos += 1
+  }
+  size - 1
+}
+
+// Match input.refill after the last processed line. Leave any remaining
+// lines to the ordinary reader, including the first record that needs it.
+export fn advance(mut ctx: Session, end: Nat) {
+  if end <= ctx.reader.src.index { return }
+  let count = end - ctx.reader.src.index
+  ctx.reader.src.index = end
+  ctx.reader.src.line += count
+  ctx.reader.row += ctx.reader.extra_rows + count
+  ctx.reader.extra_rows = 0
+  ctx.reader.column = 0
+  ctx.reader.text = ctx.reader.src.lines[end - 1] + "\n"
+  ctx.reader.pos = len(ctx.reader.text)
+  syncPosition(mut ctx)
+}
+
+export fn read(mut ctx: Session, explicit: Bool = true, packedInput: Bool = false) -> Value uses Files {
+  if ctx.result.stop { return v.make("eof") }
+  // Opening the next file can write to stderr directly, before read returns.
+  if ctx.reader.src.file_index < len(ctx.options.files.items) and not output.flush(mut ctx.result) {
+    return v.make("eof")
+  }
+  var diagnostics = ""
+  let item = input.next(mut ctx.reader, ctx.options, mut diagnostics, explicit, packedInput)
+  // jq finishes the active input request and filter before an open error
+  // stops the outer loop. In particular, inputs may keep reading here.
+  ctx.result.open_failed = ctx.reader.src.open_failed
+  if diagnostics != "" and not output.diagnostic(mut ctx.result, diagnostics) { return v.make("eof") }
+  if item.kind == "io" {
+    output.diagnostic(mut ctx.result, item.text + "\n")
+    ctx.result.code = 2
+    ctx.result.stop = true
+    return v.make("eof")
+  }
+  // The top-level VM needs a position only on fallback. An explicit read
+  // can end a reduction on this row and expose its position to the filter.
+  if explicit or item.kind != "packed" { syncPosition(mut ctx) }
+  return item
+}
+
+export fn emit(mut ctx: Session, item: Value) -> Bool {
+  if ctx.result.stop { return false }
+  output.emit(mut ctx.result, item, ctx.data, ctx.options)
+}

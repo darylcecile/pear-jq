@@ -1,0 +1,218 @@
+module strings
+
+import std.data as data
+import value as v
+import value.{Value}
+import json as j
+import ops as ops
+import formats as fmt
+import patterns as patterns
+import dates as dates
+
+fn whitespace(c: String) -> Bool {
+  let cp = j.codepoint(c)
+  return 9 <= cp <= 13 or cp == 32 or cp == 133 or cp == 160 or cp == 5760 or
+    8192 <= cp <= 8202 or cp == 8232 or cp == 8233 or cp == 8239 or cp == 8287 or cp == 12288
+}
+
+fn trim(name: String, x: Value) -> Value {
+  if x.kind != "string" { return v.make("error", "trim input must be a string") }
+  var lo = 0
+  var hi = len(x.text)
+  if name != "rtrim" {
+    while lo < hi and whitespace(x.text[lo]) { lo += 1 }
+  }
+  if name != "ltrim" {
+    while hi > lo and whitespace(x.text[hi - 1]) { hi -= 1 }
+  }
+  return v.str(v.slice(x.text, lo, hi))
+}
+
+fn affix(name: String, x: Value, arg: Value) -> Value {
+  if x.kind != "string" or arg.kind != "string" {
+    let op = if name == "endswith" or name == "rtrimstr" { "endswith" } else { "startswith" }
+    return v.make("error", op + "() requires string inputs")
+  }
+  if name == "startswith" { return v.flag(x.text.starts_with(arg.text)) }
+  if name == "endswith" { return v.flag(x.text.ends_with(arg.text)) }
+  var lo = 0
+  var hi = len(x.text)
+  let size = len(arg.text)
+  if name != "rtrimstr" and x.text.starts_with(arg.text) { lo += size }
+  if name != "ltrimstr" and size <= hi - lo and x.text.ends_with(arg.text) { hi -= size }
+  return v.str(v.slice(x.text, lo, hi))
+}
+
+fn explode(name: String, x: Value) -> Value {
+  if x.kind != "string" { return v.make("error", "explode input must be a string") }
+  if name == "ascii_downcase" { return v.str(x.text.to_ascii_lowercase()) }
+  if name == "ascii_upcase" { return v.str(x.text.to_ascii_uppercase()) }
+  var result = v.make("array")
+  for point in x.text.codepoints() {
+    v.push(mut result, v.num(v.signed(point)))
+  }
+  return result
+}
+
+fn implodePoint(item: Value) -> Nat {
+  if item.text == "Infinity" or item.text == "-Infinity" { return 0xfffd }
+  let point = v.integer(item)
+  if point < 0 or point > 0x10ffff or 0xd800 <= point <= 0xdfff { return 0xfffd }
+  return v.nat(point)
+}
+
+fn implode(x: Value) -> Value {
+  if x.kind != "array" { return v.make("error", "implode input must be an array") }
+  var points: List[Nat] = []
+  for item in data.values(x.items) {
+    if item.kind != "number" or item.text == "NaN" {
+      return v.make("error", fmt.describe(item) + " can't be imploded, unicode codepoint needs to be numeric")
+    }
+    data.append(mut points, implodePoint(item))
+  }
+  match String.from_codepoints(points) {
+    Ok(text) => v.str(text)
+    Err(e) => v.make("error", e.message)
+  }
+}
+
+fn join(x: Value, sep: Value) -> Value {
+  if x.kind != "array" and x.kind != "object" { return v.make("error", "Cannot iterate over " + fmt.describe(x)) }
+  var text = ""
+  var first = true
+  for item in data.values(x.items) {
+    if not first {
+      if sep.kind != "string" and sep.kind != "null" { return ops.binary("+", v.str(text), sep) }
+      if sep.kind == "string" { text = text + sep.text }
+    }
+    first = false
+    if item.kind == "object" or item.kind == "array" { return ops.binary("+", v.str(text), item) }
+    if item.kind != "null" { text += fmt.stringify(item) }
+  }
+  return v.str(text)
+}
+
+fn indices(x: Value, key: Value) -> Value {
+  if x.kind != "string" { return v.make("error", fmt.describe(x) + " cannot be searched, as it is not a string") }
+  if key.kind != "string" { return v.make("error", fmt.describe(key) + " is not a string") }
+  var result = v.make("array")
+  let size = len(x.text)
+  let width = len(key.text)
+  if width == 0 or not x.text.contains(key.text) { return result }
+  var i = 0
+  while i + width <= size {
+    var k = 0
+    while k < width and x.text[i + k] == key.text[k] { k += 1 }
+    if k == width { v.push(mut result, v.num(v.signed(i))) }
+    i += 1
+  }
+  return result
+}
+
+fn index_result(name: String, x: Value, key: Value) -> Value {
+  var all = v.make("array")
+  if name == "_strindices" or (x.kind == "string" and key.kind == "string") { all = indices(x, key) }
+  else if x.kind == "array" and key.kind != "array" {
+    var needle = v.make("array")
+    v.push(mut needle, key)
+    all = ops.lookup(x, needle)
+  } else { all = ops.lookup(x, key) }
+  if all.kind == "error" { return all }
+  if name == "index" { return ops.lookup(all, v.num(0)) }
+  if name == "rindex" { return ops.lookup(all, v.num(-1)) }
+  return all
+}
+
+// The evaluator can run a jq replacement expression on each edit's captures,
+// then supply the corresponding streams to replace().
+export fn edits(name: String, x: Value, pattern: Value, flags: Value) -> Value {
+  patterns.run("edits", x, pattern, flags, name == "gsub")
+}
+
+export fn replace(x: Value, found: Value, replacements: Value) -> Value {
+  if found.kind == "error" { return found with {} }
+  var result = v.make("stream")
+  var previous = 0
+  var i = 0
+  for edit in data.values(found.items) {
+    let begin = v.nat(v.integer(v.get(edit, "offset")))
+    let gap = v.slice(x.text, previous, begin)
+    let inserts = v.at(replacements, i)
+    if inserts.kind == "error" { return inserts with {} }
+    var k = 0
+    for item in data.values(inserts.items) {
+      if item.kind != "string" and item.kind != "null" { return ops.binary("+", v.str(gap), item) }
+      var text = v.at(result, k).text + gap
+      if item.kind == "string" { text = text + item.text }
+      v.put(mut result, k.to_string(), v.str(text))
+      k += 1
+    }
+    previous = begin + v.nat(v.integer(v.get(edit, "length")))
+    i += 1
+  }
+  if len(result.items) == 0 {
+    v.push(mut result, x)
+    return result
+  }
+  let tail = v.slice(x.text, previous, len(x.text))
+  if tail != "" {
+    for key in data.keys(result.items) {
+      let text = result.items[key].text + tail
+      v.put(mut result, key, v.str(text))
+    }
+  }
+  return result
+}
+
+fn substitute(name: String, x: Value, args: Value) -> Value {
+  let found = edits(name, x, v.at(args, 0), v.at(args, 2))
+  if found.kind == "error" { return found with {} }
+  var inserts = v.make("stream")
+  v.push(mut inserts, v.at(args, 1))
+  var replacements = v.make("array")
+  repeat len(found.items) { v.push(mut replacements, inserts) }
+  return replace(x, found, replacements)
+}
+
+fn regex_call(name: String, x: Value, args: Value) -> Value {
+  let arg = v.at(args, 0)
+  if name == "split" and len(args.items) == 1 {
+    if x.kind != "string" or arg.kind != "string" { return v.make("error", "split input and separator must be strings") }
+    return ops.binary("/", x, arg)
+  }
+  if name == "sub" or name == "gsub" { return substitute(name, x, args) }
+  let flags = v.at(args, 1)
+  if name == "scan" or name == "split" or name == "splits" { return patterns.run(name, x, arg, flags, true) }
+  if name == "_match_impl" and v.at(args, 2).text == "true" { return patterns.run("test", x, arg, flags, false) }
+  if len(args.items) == 1 and arg.kind != "string" {
+    if arg.kind != "array" or len(arg.items) == 0 { return v.make("error", arg.kind + " not a string or array") }
+    return patterns.run(name, x, v.at(arg, 0), v.at(arg, 1), false)
+  }
+  return patterns.run(name, x, arg, flags, false)
+}
+
+export fn apply(name: String, x: Value, args: Value) -> Value {
+  if name.starts_with("@") { return fmt.format(v.str(v.slice(name, 1, len(name))), x) }
+  if name == "format" { return fmt.format(v.at(args, 0), x) }
+  if name == "tostring" { return v.str(fmt.stringify(x)) }
+  if name == "tojson" { return v.str(j.dump(x, "", false, false)) }
+  if name == "utf8bytelength" {
+    if x.kind != "string" { return v.make("error", fmt.describe(x) + " only strings have UTF-8 byte length") }
+    return v.num(v.signed(len(x.text.bytes())))
+  }
+  if name == "trim" or name == "ltrim" or name == "rtrim" { return trim(name, x) }
+  if name == "startswith" or name == "endswith" or name == "ltrimstr" or name == "rtrimstr" or name == "trimstr" {
+    return affix(name, x, v.at(args, 0))
+  }
+  if name == "explode" or name == "ascii_upcase" or name == "ascii_downcase" { return explode(name, x) }
+  if name == "implode" { return implode(x) }
+  if name == "join" { return join(x, v.at(args, 0)) }
+  if name == "indices" or name == "index" or name == "rindex" or name == "_strindices" {
+    return index_result(name, x, v.at(args, 0))
+  }
+  if name == "match" or name == "test" or name == "capture" or name == "scan" or name == "split" or
+     name == "splits" or name == "sub" or name == "gsub" or name == "_match_impl" {
+    return regex_call(name, x, args)
+  }
+  return dates.apply(name, x, args)
+}

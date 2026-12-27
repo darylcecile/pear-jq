@@ -1,0 +1,392 @@
+module dates
+
+import std.temporal as time
+import value as v
+import value.{Value}
+import numbers as numbers
+
+fn iso() -> String { "%Y-%m-%dT%H:%M:%SZ" }
+
+fn conversion_error() -> Value {
+  v.make("error", "error converting number of seconds since epoch to datetime")
+}
+
+fn leap(year: Int) -> Bool {
+  year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+}
+
+fn ordinal(year: Int, month: Int, day: Int) -> Int {
+  let offsets: List[Int] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+  let extra = (month > 1 and leap(year)).to_int()
+  return offsets[v.nat(month)] + extra + day - 1
+}
+
+fn weekday(seconds: Int) -> Int {
+  var days = seconds / 86400
+  if seconds % 86400 < 0 { days -= 1 }
+  return ((days + 4) % 7 + 7) % 7
+}
+
+// jq months are zero-based. Start on the first of the month so that dates
+// such as [2024, 2, 0] roll back to February 29 as they do in timegm().
+fn epoch(fields: List[Int]) -> Value {
+  let month = (fields[1] % 12 + 12) % 12
+  let year = fields[0] + (fields[1] - month) / 12
+  let offset = (fields[2] - 1) * 86400 + fields[3] * 3600 + fields[4] * 60 + fields[5]
+  match time.from_parts(year, month + 1, 1, 0, 0, 0, 0) {
+    Ok(ms) => v.num(ms / 1000 + offset)
+    Err(_) => v.make("error", "invalid gmtime representation")
+  }
+}
+
+fn to_seconds(x: Value, caller: String) -> Value {
+  if x.kind == "number" and caller != "mktime" { return v.num(v.integer(x)) }
+  if x.kind != "array" and caller == "mktime" { return v.make("error", "mktime requires array inputs") }
+  let msg = caller + " requires parsed datetime inputs"
+  if x.kind != "array" { return v.make("error", msg) }
+  var fields: List[Int] = [1900, 0, 0, 0, 0, 0]
+  var i = 0
+  while i < len(x.items) and i < 8 {
+    let item = v.at(x, i)
+    if item.kind != "number" or item.text.to_ascii_lowercase() == "nan" { return v.make("error", msg) }
+    if i < 6 { fields[i] = v.integer(item).max(-2147483648).min(2147483647) }
+    i += 1
+  }
+  let seconds = epoch(fields)
+  if caller == "mktime" {
+    if seconds.text == "-1" { return v.make("error", "invalid gmtime representation") }
+    if seconds.text == "-2" { return v.make("error", "mktime not supported on this platform") }
+  }
+  return seconds
+}
+
+fn broken_down(fields: List[Int], seconds: Int, source: Value) -> Value {
+  var result = v.make("array")
+  var i = 0
+  while i < 6 {
+    if i == 5 and source.kind == "number" and source.text != seconds.to_string() {
+      let whole = numbers.math("floor", source, v.make("null"))
+      let fraction = numbers.binary("-", source, whole)
+      v.push(mut result, numbers.binary("+", v.num(fields[5]), fraction))
+    } else { v.push(mut result, v.num(fields[i])) }
+    i += 1
+  }
+  v.push(mut result, v.num(weekday(seconds)))
+  v.push(mut result, v.num(ordinal(fields[0], fields[1], fields[2])))
+  return result
+}
+
+fn from_seconds(x: Value, name: String) -> Value {
+  if x.kind != "number" { return v.make("error", name + "() requires numeric inputs") }
+  let seconds = v.integer(x)
+  if seconds < -62167219200 or seconds > 253402300799 { return conversion_error() }
+  match time.parts(seconds * 1000) {
+    Ok(p) => broken_down([p[0], p[1] - 1, p[2], p[3], p[4], p[5]], seconds, x)
+    Err(_) => conversion_error()
+  }
+}
+
+fn months() -> List[String] {
+  ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+}
+
+fn weekdays() -> List[String] {
+  ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+}
+
+fn pad(n: Int, width: Nat, fill: String = "0") -> String {
+  var s = n.to_string()
+  while len(s) < width { s = fill + s }
+  return s
+}
+
+fn composite(c: String) -> String {
+  match c {
+    "F" => "%Y-%m-%d"
+    "D" => "%m/%d/%y"
+    "x" => "%m/%d/%Y"
+    "T" => "%H:%M:%S"
+    "X" => "%H:%M:%S"
+    "R" => "%H:%M"
+    "r" => "%I:%M:%S %p"
+    "c" => "%a %e %b %T %Y"
+    "v" => "%e-%b-%Y"
+    _ => ""
+  }
+}
+
+fn week_field(c: String, year: Int, day: Int, dow: Int) -> String {
+  let monday = (dow + 6) % 7
+  if c == "U" { return pad((day + 7 - dow) / 7, 2) }
+  if c == "W" { return pad((day + 7 - monday) / 7, 2) }
+  // ISO weeks belong to the year that contains their Thursday.
+  var thursday = day + 3 - monday
+  var y = year + 0
+  let days = 365 + leap(y).to_int()
+  if thursday < 0 {
+    y -= 1
+    thursday += 365 + leap(y).to_int()
+  } else if thursday >= days {
+    y += 1
+    thursday -= days
+  }
+  if c == "G" { return pad(y, 4) }
+  if c == "g" { return pad(y % 100, 2) }
+  return pad(thursday / 7 + 1, 2)
+}
+
+fn field(c: String, p: List[Int], seconds: Int) -> String {
+  let dow = weekday(seconds)
+  let day = ordinal(p[0], p[1] - 1, p[2])
+  let hour = (p[3] + 11) % 12 + 1
+  if "UWVGg".contains(c) { return week_field(c, p[0], day, dow) }
+  match c {
+    "Y" => pad(p[0], 4)
+    "C" => pad(p[0] / 100, 2)
+    "y" => pad(p[0] % 100, 2)
+    "m" => pad(p[1], 2)
+    "d" => pad(p[2], 2)
+    "e" => pad(p[2], 2, " ")
+    "H" => pad(p[3], 2)
+    "k" => pad(p[3], 2, " ")
+    "I" => pad(hour, 2)
+    "l" => pad(hour, 2, " ")
+    "M" => pad(p[4], 2)
+    "S" => pad(p[5], 2)
+    "p" => if p[3] < 12 { "AM" } else { "PM" }
+    "w" => dow.to_string()
+    "u" => ((dow + 6) % 7 + 1).to_string()
+    "j" => pad(day + 1, 3)
+    "A" => weekdays()[v.nat(dow)]
+    "a" => v.slice(weekdays()[v.nat(dow)], 0, 3)
+    "B" => months()[v.nat(p[1] - 1)]
+    "b" => v.slice(months()[v.nat(p[1] - 1)], 0, 3)
+    "h" => v.slice(months()[v.nat(p[1] - 1)], 0, 3)
+    "s" => seconds.to_string()
+    "z" => "+0000"
+    "Z" => "UTC"
+    "t" => "\t"
+    "n" => "\n"
+    _ => c + ""
+  }
+}
+
+fn format(pattern: String, p: List[Int], seconds: Int) -> String {
+  var result = ""
+  var i = 0
+  let size = len(pattern)
+  while i < size {
+    let c = pattern[i]
+    i += 1
+    if c != "%" or i == size {
+      result = result + c
+      continue
+    }
+    if i + 1 < size and "EO".contains(pattern[i]) { i += 1 }
+    let code = pattern[i]
+    i += 1
+    let nested = composite(code)
+    if nested == "" { result += field(code, p, seconds) }
+    else { result += format(nested, p, seconds) }
+  }
+  return result
+}
+
+fn format_iso(seconds: Int) -> Value {
+  match time.format(seconds * 1000) {
+    Ok(text) => v.str(text.replace(".000Z", "Z"))
+    Err(_) => conversion_error()
+  }
+}
+
+fn strftime(name: String, x: Value, pattern: Value) -> Value {
+  if pattern.kind != "string" { return v.make("error", name + "/1 requires a string format") }
+  let timestamp = to_seconds(x, name + "/1")
+  if timestamp.kind == "error" { return timestamp with {} }
+  let seconds = v.integer(timestamp)
+  if seconds < -62167219200 or seconds > 253402300799 { return conversion_error() }
+  if pattern.text == iso() { return format_iso(seconds) }
+  match time.parts(seconds * 1000) {
+    Ok(p) => v.str(format(pattern.text, p, seconds))
+    Err(_) => conversion_error()
+  }
+}
+
+class Parsed {
+  var fields: List[Int] = [1900, 0, 0, 0, 0, 0]
+  var pos: Nat = 0
+  var offset: Int = 0
+  var ordinal_day: Int = 0
+}
+
+fn digits(s: String, mut parsed: Parsed, width: Nat) -> Int {
+  let begin = parsed.pos
+  var n: Int = 0
+  while parsed.pos < len(s) and parsed.pos < begin + width {
+    let b = s[parsed.pos].bytes()[0]
+    if b < 48 or b > 57 { break }
+    n = n * 10 + v.signed(b - 48)
+    parsed.pos += 1
+  }
+  if parsed.pos == begin { return -1 }
+  return n
+}
+
+fn read_name(s: String, mut p: Parsed, names: List[String]) -> Int {
+  let tail = v.slice(s, p.pos, len(s)).to_ascii_lowercase()
+  var i = 0
+  for name in names {
+    let lower = name.to_ascii_lowercase()
+    if tail.starts_with(lower) {
+      p.pos += len(lower)
+      return v.signed(i)
+    }
+    if tail.starts_with(v.slice(lower, 0, 3)) {
+      p.pos += 3
+      return v.signed(i)
+    }
+    i += 1
+  }
+  return -1
+}
+
+fn zone(s: String, mut p: Parsed) -> Bool {
+  if p.pos >= len(s) or not "+-".contains(s[p.pos]) { return false }
+  let negative = s[p.pos] == "-"
+  p.pos += 1
+  let hours = digits(s, mut p, 2)
+  if p.pos < len(s) and s[p.pos] == ":" { p.pos += 1 }
+  let minutes = digits(s, mut p, 2)
+  if hours < 0 or hours > 23 or minutes < 0 or minutes > 59 { return false }
+  p.offset = hours * 3600 + minutes * 60
+  if negative { p.offset = -p.offset }
+  return true
+}
+
+fn read_field(s: String, code: String, mut p: Parsed) -> Bool {
+  if "Bbh".contains(code) {
+    let month = read_name(s, mut p, months())
+    p.fields[1] = month
+    return month >= 0
+  }
+  if code == "a" or code == "A" { return read_name(s, mut p, weekdays()) >= 0 }
+  if code == "p" {
+    let ampm = read_name(s, mut p, ["AM", "PM"])
+    if ampm < 0 { return false }
+    p.fields[3] = p.fields[3] % 12 + ampm * 12
+    return true
+  }
+  if code == "z" { return zone(s, mut p) }
+  if code == "Z" { return read_name(s, mut p, ["UTC", "GMT"]) >= 0 }
+  if code == "%" {
+    if p.pos >= len(s) or s[p.pos] != "%" { return false }
+    p.pos += 1
+    return true
+  }
+  while p.pos < len(s) and s[p.pos].trim() == "" { p.pos += 1 }
+  if code == "t" or code == "n" { return true }
+  let width = match code {
+    "Y" => 4
+    "j" => 3
+    "w" => 1
+    "u" => 1
+    _ => 2
+  }
+  let n = digits(s, mut p, width)
+  if n < 0 { return false }
+  if code == "Y" { p.fields[0] = n }
+  else if code == "C" { p.fields[0] = n * 100 + p.fields[0] % 100 }
+  else if code == "y" { p.fields[0] = if n < 69 { 2000 + n } else { 1900 + n } }
+  else if code == "m" and 1 <= n <= 12 { p.fields[1] = n - 1 }
+  else if "de".contains(code) and 1 <= n <= 31 { p.fields[2] = n }
+  else if "Hk".contains(code) and n <= 23 { p.fields[3] = n }
+  else if "Il".contains(code) and 1 <= n <= 12 { p.fields[3] = n }
+  else if code == "M" and n <= 59 { p.fields[4] = n }
+  else if code == "S" and n <= 60 { p.fields[5] = n }
+  else if code == "j" and 1 <= n <= 366 { p.ordinal_day = n }
+  else if code == "u" or code == "w" { return n <= 7 }
+  else { return false }
+  return true
+}
+
+fn parse(s: String, pattern: String, mut p: Parsed) -> Bool {
+  var i = 0
+  while i < len(pattern) {
+    let c = pattern[i]
+    i += 1
+    if c == "%" {
+      if i == len(pattern) { return false }
+      if i + 1 < len(pattern) and "EO".contains(pattern[i]) { i += 1 }
+      let code = pattern[i]
+      i += 1
+      let nested = composite(code)
+      if nested != "" {
+        if not parse(s, nested, mut p) { return false }
+      } else if not read_field(s, code, mut p) { return false }
+    } else if c.trim() == "" {
+      while p.pos < len(s) and s[p.pos].trim() == "" { p.pos += 1 }
+    } else {
+      if p.pos >= len(s) or s[p.pos] != c { return false }
+      p.pos += 1
+    }
+  }
+  return true
+}
+
+fn strptime(x: Value, pattern: Value) -> Value {
+  if x.kind != "string" or pattern.kind != "string" { return v.make("error", "strptime/1 requires string inputs and arguments") }
+  if pattern.text == iso() and len(x.text) == 20 {
+    // Only canonical UTC timestamps can bypass jq's field and suffix parsing.
+    match time.parse(x.text) {
+      Ok(ms) => {
+        let seconds = ms / 1000
+        if format_iso(seconds).text == x.text { return from_seconds(v.num(seconds), "gmtime") }
+      }
+      Err(_) => {}
+    }
+  }
+  if pattern.text == "%s" {
+    match x.text.to_int() {
+      Ok(seconds) => { return from_seconds(v.num(seconds), "gmtime") }
+      Err(_) => { return v.make("error", "date \"" + x.text + "\" does not match format \"%s\"") }
+    }
+  }
+  var p = Parsed()
+  if not parse(x.text, pattern.text, mut p) or (p.pos < len(x.text) and x.text[p.pos].trim() != "") {
+    return v.make("error", "date \"" + x.text + "\" does not match format \"" + pattern.text + "\"")
+  }
+  if p.ordinal_day > 0 {
+    p.fields[1] = 0
+    p.fields[2] = p.ordinal_day
+  }
+  let timestamp = epoch(p.fields)
+  if timestamp.kind == "error" { return timestamp with {} }
+  let seconds = v.integer(timestamp)
+  var result = broken_down(p.fields, seconds, v.make("null"))
+  if p.offset != 0 or p.ordinal_day > 0 { result = from_seconds(v.num(seconds - p.offset), "gmtime") }
+  if p.pos < len(x.text) { v.push(mut result, v.str(v.slice(x.text, p.pos, len(x.text)))) }
+  return result
+}
+
+fn now() -> Value {
+  match time.now() {
+    Ok(ms) => numbers.binary("/", v.num(ms), v.num(1000))
+    Err(e) => v.make("error", e.message)
+  }
+}
+
+export fn apply(name: String, x: Value, args: Value) -> Value {
+  if name == "now" { return now() }
+  // std.temporal exposes UTC only, including for the local-time variants.
+  if name == "gmtime" or name == "localtime" { return from_seconds(x, name) }
+  if name == "mktime" { return to_seconds(x, "mktime") }
+  if name == "strftime" or name == "strflocaltime" { return strftime(name, x, v.at(args, 0)) }
+  if name == "strptime" { return strptime(x, v.at(args, 0)) }
+  if name == "todate" or name == "todateiso8601" { return strftime("strftime", x, v.str(iso())) }
+  if name == "fromdate" or name == "fromdateiso8601" {
+    let parsed = strptime(x, v.str(iso()))
+    if parsed.kind == "error" { return parsed with {} }
+    return to_seconds(parsed, "mktime")
+  }
+  return v.make("unknown")
+}

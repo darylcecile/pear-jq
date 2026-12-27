@@ -1,0 +1,7 @@
+/.pear-cache/
+/jq
+*.dSYM/
+.DS_Store
+._*
+__pycache__/
+*.py[cod]

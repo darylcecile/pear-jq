@@ -1,0 +1,288 @@
+module ordering
+
+import std.data as data
+import std.json as native
+import json as json
+import packed as packed
+import value as v
+import value.{Value}
+import ops as ops
+
+// Generic rows stay in the input. A compact slurp retains either parsed
+// documents or validated text for consumers that read selected rows.
+// A group spans two consecutive offsets in ids.
+export class Order {
+  var ids: List[Nat] = []
+  var groups: List[Nat] = []
+  var size: Nat = 0
+  var operation: String = ""
+  var path: List[String] = []
+  var documents: List[native.Value] = []
+  var deferred: Bool = false
+  var texts: List[String] = []
+}
+
+export class Keys {
+  var integers: List[Int] = []
+  var strings: List[String] = []
+}
+
+// Read integer literals directly, without a binary64 conversion. Keep signed
+// zero, decimals, exponents and out-of-range integers on the jq path.
+fn integerKey(token: String, mut keys: Keys) -> Bool {
+  if len(keys.strings) > 0 or token == "-0" { return false }
+  match token.to_int() {
+    Ok(n) => { data.append(mut keys.integers, n); return true }
+    Err(_) => false
+  }
+}
+
+// Both selectors validate the entire row before we retain its original text.
+export fn projectRow(text: String, path: List[String], mut keys: Keys) -> Bool fails native.JsonError {
+  if len(path) == 1 {
+    let token = try native.select_field(text, path[0], duplicates: "last")
+    if not token.starts_with("\"") { return integerKey(token, mut keys) }
+    if len(keys.integers) > 0 { return false }
+    let value = try native.parse(token)
+    data.append(mut keys.strings, try value.as_string())
+    return true
+  }
+  let doc = try native.document_with(text, duplicates: "last")
+  var cursor = native.root(doc)
+  for key in path { cursor = try native.field_at(doc, cursor, key) }
+  if len(keys.strings) == 0 {
+    match native.number_text_at(doc, cursor) {
+      Ok(token) => { return integerKey(token, mut keys) }
+      Err(_) => {}
+    }
+  }
+  if len(keys.integers) > 0 { return false }
+  data.append(mut keys.strings, try native.string_at(doc, cursor))
+  true
+}
+
+fn project(x: Value, path: List[String], i: Nat, mut keys: Keys) -> Bool {
+  if i < len(path) {
+    if x.kind != "object" or not (path[i] in x.items) { return false }
+    return project(x.items[path[i]], path, i + 1, mut keys)
+  }
+  if x.kind == "string" and len(keys.integers) == 0 {
+    data.append(mut keys.strings, x.text)
+    return true
+  }
+  if x.kind != "number" or len(keys.strings) > 0 { return false }
+  // Exact in both decimal and computed binary64 comparisons.
+  match x.text.to_int() {
+    Ok(n) if -9007199254740992 <= n <= 9007199254740992 => {
+      data.append(mut keys.integers, n)
+      return true
+    }
+    _ => false
+  }
+}
+
+fn projectDocument(doc: native.Value, path: List[String], i: Nat, mut keys: Keys) -> Bool {
+  if i < len(path) {
+    return match doc.field(path[i]) {
+      Ok(child) => projectDocument(child, path, i + 1, mut keys)
+      Err(_) => false
+    }
+  }
+  if doc.kind() == "string" and len(keys.integers) == 0 {
+    match doc.as_string() {
+      Ok(text) => { data.append(mut keys.strings, text); return true }
+      Err(_) => { return false }
+    }
+  }
+  if len(keys.strings) > 0 { return false }
+  match doc.as_int() {
+    Ok(n) => { data.append(mut keys.integers, n); return true }
+    Err(_) => false
+  }
+}
+
+fn compare(by: Value, keys: Keys, a: Nat, b: Nat) -> Int {
+  if len(keys.integers) > 0 {
+    if keys.integers[a] == keys.integers[b] { return 0 }
+    if keys.integers[a] < keys.integers[b] { return -1 }
+    return 1
+  }
+  if len(keys.strings) > 0 {
+    if keys.strings[a] == keys.strings[b] { return 0 }
+    if keys.strings[a] < keys.strings[b] { return -1 }
+    return 1
+  }
+  ops.compare(by.items[a.to_string()], by.items[b.to_string()])
+}
+
+// Merge only indices, taking the left row on ties to keep the order stable.
+fn mergeSort(by: Value, keys: Keys, mut ids: List[Nat], mut tmp: List[Nat], begin: Nat, end: Nat) -> Bool {
+  if end - begin < 2 { return true }
+  let mid = begin + (end - begin) / 2
+  if not mergeSort(by, keys, mut ids, mut tmp, begin, mid) { return false }
+  if not mergeSort(by, keys, mut ids, mut tmp, mid, end) { return false }
+  var left = begin
+  var right = mid
+  var i = begin
+  while left < mid {
+    if right < end {
+      let cmp = compare(by, keys, ids[left], ids[right])
+      if cmp == -2147483648 { return false }
+      if cmp > 0 {
+        tmp[i] = ids[right]
+        right += 1
+        i += 1
+        continue
+      }
+    }
+    tmp[i] = ids[left]
+    left += 1
+    i += 1
+  }
+  var pos = begin
+  while pos < i {
+    ids[pos] = tmp[pos]
+    pos += 1
+  }
+  true
+}
+
+export fn plan(name: String, by: Value, expr: Value) -> Order fails Value {
+  // A missing field, a type mismatch or a generator leaves the entire key
+  // filter to the evaluator. Identity keys can always use the borrowed rows.
+  var path: List[String] = []
+  if not ops.fieldPath(expr, mut path) { return Err(v.make("unknown")) }
+  var keys = Keys()
+  let size = len(by.items)
+  var i = 0
+  while i < size {
+    if not project(by.items[i.to_string()], path, 0, mut keys) {
+      if len(path) > 0 { return Err(v.make("unknown")) }
+      keys = Keys()
+      break
+    }
+    i += 1
+  }
+  var result = Order()
+  if not arrange(name, by, keys, size, mut result) {
+    return Err(v.make("error", "Comparison too deep"))
+  }
+  return result
+}
+
+export fn own(take order: Order) -> Order { order }
+
+// No filter has run when projection fails. The caller still owns every
+// document in input order and can expand the array for ordinary evaluation.
+export fn load(mut order: Order, mut keys: Keys) -> Bool {
+  let size = len(order.documents) + len(order.texts)
+  if order.operation == "" {
+    order.size = size
+    return true
+  }
+  for doc in order.documents {
+    if not projectDocument(doc, order.path, 0, mut keys) { return false }
+  }
+  let name = order.operation + ""
+  return arrange(name, v.make("null"), keys, size, mut order)
+}
+
+fn arrange(name: String, by: Value, keys: Keys, size: Nat, mut result: Order) -> Bool {
+  var tmp: List[Nat] = []
+  var i = 0
+  while i < size {
+    data.append(mut result.ids, i)
+    data.append(mut tmp, i)
+    i += 1
+  }
+  if not mergeSort(by, keys, mut result.ids, mut tmp, 0, size) { return false }
+  let grouped = name == "group_by"
+  if not grouped and name != "unique" and name != "unique_by" {
+    result.size = size
+    return true
+  }
+  i = 0
+  while i < size {
+    var same = false
+    if i > 0 {
+      let cmp = compare(by, keys, result.ids[i], result.ids[i - 1])
+      if cmp == -2147483648 { return false }
+      same = cmp == 0
+    }
+    if not same {
+      if grouped { data.append(mut result.groups, i) }
+      else { result.ids[result.size] = result.ids[i] }
+      result.size += 1
+    }
+    i += 1
+  }
+  if grouped { data.append(mut result.groups, size) }
+  return true
+}
+
+export fn original(order: Order, i: Nat) -> Value {
+  if not order.deferred { return packed.expand(order.documents[i]) }
+  // Reparse only requested rows. The jq parser preserves decimal literals
+  // and signed zero anywhere in the row, including fields outside the key.
+  var pos = 0
+  json.parse(order.texts[i], mut pos)
+}
+
+export fn document(order: Order, i: Nat) -> Value {
+  if len(order.ids) == 0 { return original(order, i) }
+  return original(order, order.ids[i])
+}
+
+fn row(x: Value, order: Order, i: Nat) -> Value {
+  if order.deferred or len(order.documents) > 0 { return document(order, i) }
+  ops.copyTree(x.items[order.ids[i].to_string()])
+}
+
+fn rows(x: Value, order: Order, begin: Nat, end: Nat) -> Value {
+  var result = v.make("array")
+  result.deep = x.deep
+  var i = begin
+  while i < end {
+    result.items[(i - begin).to_string()] = row(x, order, i)
+    i += 1
+  }
+  result
+}
+
+export fn group(x: Value, order: Order, i: Nat, reads: List[Value] = []) -> Value {
+  let begin = order.groups[i]
+  let end = order.groups[i + 1]
+  if len(reads) == 0 { return rows(x, order, begin, end) }
+  let size = end - begin
+  var result = v.make("array")
+  for read in reads {
+    let slot = len(result.items).to_string()
+    if read.kind == "length" {
+      result.items[slot] = v.num(v.signed(size))
+    } else if read.kind == "slice" {
+      let (lo, hi) = ops.limits(size, read.items["0"], read.items["1"])
+      result.items[slot] = rows(x, order, begin + lo, begin + hi)
+    } else {
+      var index = v.integer(read)
+      if index < 0 { index += v.signed(size) }
+      if index < 0 or v.nat(index) >= size {
+        result.items[slot] = v.make("null")
+      } else {
+        result.items[slot] = row(x, order, begin + v.nat(index))
+      }
+    }
+  }
+  return result
+}
+
+export fn array(x: Value, order: Order, begin: Nat, end: Nat) -> Value {
+  if len(order.groups) == 0 { return rows(x, order, begin, end) }
+  var result = v.make("array")
+  result.deep = x.deep
+  var i = begin
+  while i < end {
+    result.items[(i - begin).to_string()] = group(x, order, i)
+    i += 1
+  }
+  result
+}

@@ -1,0 +1,304 @@
+module input
+
+import std.builder as builder
+import std.data as data
+import std.files.{Files}
+import std.json as native
+import std.regex as regex
+import packed as packed
+import ordering as ordering
+import value as v
+import value.{Value}
+import options.{Options}
+import json as json
+import source as source
+import source.{Source}
+import streaming as streaming
+import streaming.{Stream}
+
+export class Reader {
+  var src: Source = Source()
+  var stream: Stream = Stream()
+  var text: String = ""
+  var document: native.Value = native.null()
+  var order: ordering.Order = ordering.Order()
+  var keys: ordering.Keys = ordering.Keys()
+  var exponent: List[regex.Regex] = packed.exponent()
+  var pos: Nat = 0
+  var row: Nat = 1
+  var column: Nat = 0
+  var extra_rows: Nat = 0
+  var parts: List[String] = []
+  var part: Nat = 0
+  var waiting: Bool = true
+  var eof: Bool = false
+  var slurped: Bool = false
+}
+
+fn readPart(mut r: Reader, o: Options) -> String uses Files {
+  if r.part < len(r.parts) {
+    r.waiting = false
+    r.part += 1
+    return r.parts[r.part - 1] + ""
+  }
+  let line = source.read(mut r.src, o.files, o.stream)
+  if line == "" { r.eof = true }
+  if not o.seq or not line.contains("\u{1e}") { return line }
+  match line.split("\u{1e}") {
+    Ok(parts) => {
+      r.parts = parts
+      r.part = 1
+      return parts[0] + ""
+    }
+    Err(e) => { r.src.error = e.message; return "" }
+  }
+}
+
+fn refill(mut r: Reader, o: Options) uses Files {
+  if r.text.ends_with("\n") {
+    r.row += r.extra_rows + 1
+    r.column = 0
+  } else if r.extra_rows > 0 {
+    r.row += r.extra_rows
+    r.column = 0
+    match r.text.split("\n") {
+      Ok(lines) => { r.column = len(lines[len(lines) - 1].bytes()) }
+      Err(_) => {}
+    }
+  } else { r.column += len(r.text.bytes()) }
+  r.extra_rows = 0
+  if r.part < len(r.parts) { r.column += 1 }
+  r.pos = 0
+  r.text = readPart(mut r, o)
+  if r.row == 1 and r.column == 0 and r.text.starts_with("\u{feff}") {
+    r.text = r.text.replace("\u{feff}", "")
+  }
+}
+
+// For a partial value, find its closing delimiter before retrying so that
+// long arrays parse once.
+fn extend(mut r: Reader, o: Options, begin: Nat) -> Bool uses Files {
+  var depth = 0
+  var quoted = false
+  var escaped = false
+  var pos = begin
+  var pending = builder.create()
+  builder.append(mut pending, r.text)
+  var extended = false
+  var text = r.text + ""
+  while true {
+    while pos < len(text) {
+      let c = text[pos]
+      pos += 1
+      if escaped { escaped = false; continue }
+      if quoted and c == "\\" { escaped = true; continue }
+      if c == "\"" { quoted = not quoted }
+      if not quoted {
+        if c in "[{" { depth += 1 }
+        if c in "]}" and depth > 0 { depth -= 1 }
+        if depth == 0 and not (c in " \t\r\n") { break }
+      }
+    }
+    if (depth == 0 and not quoted) or r.part < len(r.parts) or r.eof { break }
+    let new_row = text.ends_with("\n")
+    text = readPart(mut r, o)
+    if text == "" { break }
+    if new_row { r.extra_rows += 1 }
+    builder.append(mut pending, text)
+    extended = true
+    pos = 0
+  }
+  if not extended { return false }
+  match builder.to_text(pending) {
+    Ok(complete) => { r.text = complete }
+    Err(e) => { r.src.error = e.message; return false }
+  }
+  r.pos = begin
+  true
+}
+
+fn location(r: Reader, rs: Bool) -> String {
+  var row = r.row
+  var column = r.column
+  var i = 0
+  while i < r.pos {
+    if r.text[i] == "\n" { row += 1; column = 0 }
+    else { column += len(r.text[i].bytes()) }
+    i += 1
+  }
+  if rs { column += 1 }
+  " at line " + row.to_string() + ", column " + column.to_string()
+}
+
+fn failure(mut r: Reader, o: Options, reason: String, rs: Bool) -> Value {
+  let description = match reason.split(" at line ") {
+    Ok(parts) => parts[0] + ""
+    Err(_) => reason + ""
+  }
+  var message = description + location(r, rs)
+  if o.seq and not rs and not r.eof and not description.ends_with(" at EOF") {
+    message += " (need RS to resync)"
+  }
+  var out = v.make("error", message)
+  if o.stream_errors {
+    out = v.make("array")
+    v.push(mut out, v.str(message))
+    v.push(mut out, streaming.path(r.stream))
+  }
+  r.stream = Stream()
+  // jq resets to normal parsing at the next byte after a sequence error.
+  // In ordinary stream-errors mode it discards the rest of the input buffer.
+  if not o.seq { r.pos = len(r.text) }
+  out
+}
+
+export fn expand(r: Reader) -> Value {
+  packed.expand(r.document, r.text)
+}
+
+// Release each compact document as soon as its replacement is available.
+export fn expandRows(mut order: ordering.Order) -> Value {
+  var result = v.make("array")
+  var i = 0
+  let size = len(order.documents) + len(order.texts)
+  while i < size {
+    result.items[i.to_string()] = ordering.original(order, i)
+    if order.deferred { order.texts[i] = "" }
+    else { order.documents[i] = native.null() }
+    i += 1
+  }
+  order = ordering.Order()
+  return result
+}
+
+fn own(take doc: native.Value) -> native.Value { doc }
+
+fn parse(mut r: Reader, o: Options, packedInput: Bool) -> Value {
+  if o.stream { return streaming.advance(mut r.stream, r.text, mut r.pos) }
+  // Advance only for a complete document. Ordering uses the last value of a
+  // repeated key. Full trees with duplicates need the jq parser at the original position.
+  if r.pos == 0 and packedInput and r.order.deferred {
+    match ordering.projectRow(r.text, r.order.path, mut r.keys) {
+      Ok(true) => {
+        r.pos = len(r.text)
+        data.append(mut r.order.texts, r.text)
+        return v.make("packed")
+      }
+      _ => { return json.parse(r.text, mut r.pos) }
+    }
+  }
+  if r.pos == 0 and not o.seq and packed.eligible(r.text, r.exponent) {
+    match native.parse(r.text) {
+      Ok(doc) => {
+        r.pos = len(r.text)
+        if packedInput {
+          if o.slurp {
+            let i = len(r.order.documents)
+            data.append(mut r.order.documents, native.null())
+            r.order.documents[i] = own(take doc)
+          } else {
+            r.document = own(take doc)
+          }
+          return v.make("packed")
+        }
+        return packed.expand(doc, r.text)
+      }
+      Err(_) => {}
+    }
+  }
+  json.parse(r.text, mut r.pos)
+}
+
+fn record(mut r: Reader, o: Options, packedInput: Bool = false) -> Value uses Files {
+  if o.raw_input {
+    let line = source.read(mut r.src, o.files)
+    if line == "" { return v.make("eof") }
+    if o.slurp { return v.str(line) }
+    return v.str(line.replace("\n", ""))
+  }
+  while not r.eof or r.pos < len(r.text) {
+    if r.stream.closing.kind != "none" {
+      let closing = r.stream.closing with { kind: "array" }
+      r.stream.closing = v.make("none")
+      return closing
+    }
+    if r.pos >= len(r.text) {
+      if r.part < len(r.parts) and r.stream.depth > 0 { return failure(mut r, o, "Truncated value", true) }
+      refill(mut r, o)
+      if r.eof {
+        if r.src.error != "" { break }
+        if o.seq and r.waiting { return failure(mut r, o, "Unfinished abandoned text at EOF", false) }
+        if r.stream.depth > 0 { return failure(mut r, o, "Unfinished JSON term at EOF", false) }
+        break
+      }
+      if o.seq and r.waiting { r.pos = len(r.text); continue }
+    }
+    let begin = r.pos
+    var item = parse(mut r, o, packedInput)
+    if item.kind == "error" and item.text.starts_with("Unfinished ") and r.part == len(r.parts) {
+      if extend(mut r, o, begin) { item = parse(mut r, o, packedInput) }
+    }
+    if item.kind == "eof" or item.kind == "none" { continue }
+    let at_rs = r.part < len(r.parts) and r.pos == len(r.text)
+    if item.kind == "error" {
+      if at_rs and item.text.contains(" at EOF") { return failure(mut r, o, "Truncated value", true) }
+      return failure(mut r, o, item.text, false)
+    }
+    if o.seq and r.pos == len(r.text) and item.kind in ["number", "boolean", "null"] {
+      if at_rs {
+        if item.kind == "number" { return failure(mut r, o, "Potentially truncated top-level numeric value", true) }
+        return failure(mut r, o, "Truncated value", true)
+      }
+      if item.kind == "number" { return failure(mut r, o, "Potentially truncated top-level numeric value at EOF", false) }
+    }
+    return item
+  }
+  v.make("eof")
+}
+
+export fn next(mut r: Reader, o: Options, mut diagnostics: String, explicit: Bool = false, packedInput: Bool = false) -> Value uses Files {
+  if not o.slurp and not o.seq {
+    let item = record(mut r, o, packedInput)
+    if r.src.error != "" { return v.make("io", r.src.error) }
+    return item
+  }
+  if r.slurped { return v.make("eof") }
+  var compact = packedInput and not explicit and o.slurp and not o.raw_input and not o.stream and not o.seq
+  var batch = v.make("array")
+  var text = builder.create()
+  while true {
+    let item = record(mut r, o, compact)
+    if r.src.error != "" { return v.make("io", r.src.error) }
+    if item.kind == "error" {
+      if not o.seq or explicit { return item }
+      diagnostics += "jq: ignoring parse error: " + item.text + "\n"
+      continue
+    }
+    if not o.slurp { return item }
+    if item.kind == "eof" { break }
+    if item.kind == "packed" { continue }
+    if compact {
+      // The ordinary parser already consumed this row. Convert the prefix once
+      // and append this result in place, then continue with the same reader.
+      batch = expandRows(mut r.order)
+      r.keys = ordering.Keys()
+      compact = false
+    }
+    if o.raw_input {
+      builder.append(mut text, item.text)
+    } else {
+      let key = len(batch.items).to_string()
+      if item.deep { batch.deep = true }
+      batch.items[key] = v.owned(take item)
+    }
+  }
+  r.slurped = true
+  if compact { return v.make("packedArray") }
+  if o.raw_input {
+    return match builder.to_text(text) {
+      Ok(all) => v.str(all)
+      Err(e) => v.make("io", e.message)
+    }
+  }
+  batch
+}

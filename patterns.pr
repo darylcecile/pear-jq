@@ -1,0 +1,284 @@
+module patterns
+
+import std.data as data
+import std.regex as rx
+import std.regex.{Capture, Regex}
+import value as v
+import value.{Value}
+import formats as fmt
+
+fn failure(reason: String) -> Value {
+  if reason == "invalid class range" { return v.make("error", "Regex failure: empty range in char class") }
+  v.make("error", "Regex failure: " + reason)
+}
+
+fn group_name(s: String, mut i: Nat) -> Value {
+  let close = if s[i] == "<" { ">" } else { "'" }
+  i += 1
+  let begin = i
+  while i < len(s) and s[i] != close { i += 1 }
+  if i == begin or i == len(s) { return failure("invalid group name") }
+  let name = v.slice(s, begin, i)
+  i += 1
+  if "0123456789".contains(name[0]) { return failure("invalid group name <" + name + ">") }
+  return v.str(name)
+}
+
+fn word() -> String { "[\\p{L}\\p{M}\\p{N}\\p{Pc}]" }
+
+fn word_boundary(positive: Bool) -> String {
+  let w = word()
+  if positive { return "(?:(?<=" + w + ")(?!" + w + ")|(?<!" + w + ")(?=" + w + "))" }
+  return "(?:(?<=" + w + ")(?=" + w + ")|(?<!" + w + ")(?!" + w + "))"
+}
+
+fn escape(code: String, in_class: Bool) -> String {
+  if code == "A" { return "^" }
+  if code == "z" or code == "Z" { return "$" }
+  if code == "d" { return "\\p{Nd}" }
+  if code == "D" { return "\\P{Nd}" }
+  if code == "s" and in_class { return "\\s\\p{Z}\u{85}" }
+  if code == "s" { return "[\\s\\p{Z}\u{85}]" }
+  if code == "S" and not in_class { return "[^\\s\\p{Z}\u{85}]" }
+  if code == "w" and in_class { return "\\p{L}\\p{M}\\p{N}\\p{Pc}" }
+  if code == "w" { return word() }
+  if code == "W" and not in_class { return "[^\\p{L}\\p{M}\\p{N}\\p{Pc}]" }
+  if (code == "b" or code == "B") and not in_class { return word_boundary(code == "b") }
+  if code == " " or code == "#" { return code + "" }
+  return "\\" + code
+}
+
+// Preserve capture numbering while removing Oniguruma's group names. Pear
+// calls the dot-all flag 's'; jq calls it 'm' or 'p'.
+fn translate(s: String, flags: String) -> Value {
+  var names = v.make("array")
+  var pattern = ""
+  if flags.contains("i") { pattern += "(?i)" }
+  if flags.contains("m") or flags.contains("p") { pattern += "(?s)" }
+  let extended = flags.contains("x")
+  var in_class = false
+  var depth = 0
+  var i = 0
+  let size = len(s)
+  while i < size {
+    let c = s[i]
+    i += 1
+    if c == "\\" and i < size {
+      pattern += escape(s[i], in_class)
+      i += 1
+      continue
+    }
+    if in_class {
+      if c == "]" { in_class = false }
+      pattern = pattern + c
+      continue
+    }
+    if extended and c.trim() == "" { continue }
+    if extended and c == "#" {
+      while i < size and s[i] != "\n" { i += 1 }
+      continue
+    }
+    if c == "$" and not s.contains("(?m") {
+      // Perl-style $ also accepts the position immediately before a final LF.
+      pattern += "(?:$|(?=\\n)(?!\\n[\\s\\S]))"
+      continue
+    }
+    if c == "[" { in_class = true }
+    if c == "(" {
+      depth += 1
+      if i >= size or s[i] != "?" { v.push(mut names, v.make("null")) }
+      else if i + 2 < size and (s[i + 1] == "'" or (s[i + 1] == "<" and s[i + 2] != "=" and s[i + 2] != "!")) {
+        i += 1
+        let name = group_name(s, mut i)
+        if name.kind == "error" { return name }
+        v.push(mut names, name)
+      }
+    } else if c == ")" {
+      if depth == 0 { return failure("unmatched close parenthesis") }
+      depth -= 1
+    } else if c == "*" or c == "+" or c == "?" {
+      if i == 1 { return failure("target of repeat operator is not specified") }
+      if i < size and s[i] == "?" {
+        // The matcher is greedy. Find the first acceptable end separately.
+        names = names with { kind: "lazy" }
+        i += 1
+      }
+    }
+    pattern = pattern + c
+  }
+  if in_class { return failure("premature end of char-class") }
+  if depth != 0 { return failure("end pattern with unmatched parenthesis") }
+  if pattern == "(?i)" or pattern == "(?s)" or pattern == "(?i)(?s)" { pattern = "" }
+  return names with { text: pattern }
+}
+
+// A plain first match needs only one compiled rule. Empty names preserve the
+// positions of unnamed groups; lazy matching needs the full search below.
+export fn prepare(pattern: String, mut names: List[String]) -> List[Regex] fails rx.RegexError {
+  let translated = translate(pattern, "")
+  if translated.kind != "array" { return Err(rx.RegexError("requires regular evaluator")) }
+  for group in data.values(translated.items) { data.append(mut names, group.text) }
+  [try rx.compile(translated.text)]
+}
+
+fn capture_object(cap: Capture, base: Nat, name: Value) -> Value {
+  var obj = v.make("object")
+  if cap.matched {
+    v.put(mut obj, "offset", v.num(v.signed(base + cap.begin)))
+    v.put(mut obj, "length", v.num(v.signed(cap.end - cap.begin)))
+    v.put(mut obj, "string", v.str(cap.text))
+  } else {
+    v.put(mut obj, "offset", v.num(-1))
+    v.put(mut obj, "string", v.make("null"))
+    v.put(mut obj, "length", v.num(0))
+  }
+  v.put(mut obj, "name", name)
+  return obj
+}
+
+fn render(mode: String, caps: List[Capture], names: Value, base: Nat, prefix: Nat) -> Value {
+  let whole = caps[0]
+  let begin = whole.begin + prefix
+  let size = whole.end - begin
+  var groups = v.make("array")
+  if mode == "capture" or mode == "edits" { groups = v.make("object") }
+  var i = 1
+  while i < len(caps) {
+    let name = v.at(names, i - 1)
+    let cap = caps[i]
+    let part = if cap.matched { v.str(cap.text) } else { v.make("null") }
+    if mode == "scan" { v.push(mut groups, part) }
+    else if groups.kind == "array" { v.push(mut groups, capture_object(cap, base, name)) }
+    else if name.kind == "string" { v.put(mut groups, name.text, part) }
+    i += 1
+  }
+  if mode == "capture" or (mode == "scan" and len(caps) > 1) { return groups }
+  let text = v.str(v.slice(whole.text, prefix, prefix + size))
+  if mode == "scan" { return text }
+  var obj = v.make("object")
+  v.put(mut obj, "offset", v.num(v.signed(base + begin)))
+  v.put(mut obj, "length", v.num(v.signed(size)))
+  if mode != "edits" { v.put(mut obj, "string", text) }
+  v.put(mut obj, "captures", groups)
+  return obj
+}
+
+// For a lazy expression, test shorter prefixes at the same starting offset.
+// A prefix ending inside a word does not create a real word boundary.
+fn search(rule: Regex, s: String, names: Value, longest: Bool, prefix: Nat) -> List[Capture] fails rx.RegexError {
+  var first = try rx.captures(rule, s)
+  if len(first) == 0 { return first }
+  if names.kind == "lazy" and not longest {
+    let check_boundary = names.text.ends_with(word_boundary(true))
+    let boundary = try rx.compile("^(?s:.)" + word_boundary(true))
+    var end = first[0].begin + prefix
+    while end < first[0].end {
+      if not check_boundary or end == 0 or rx.is_match(boundary, s[end - 1] + s[end]) {
+        let shorter = try rx.captures(rule, v.slice(s, 0, end))
+        if len(shorter) > 0 and shorter[0].begin == first[0].begin and shorter[0].end == end { return shorter }
+      }
+      end += 1
+    }
+  }
+  if longest and names.text != "" {
+    let preceding = if prefix == 0 { "" } else { "(?s:.)" }
+    let anchored = try rx.compile(preceding + "(?:" + names.text + ")$")
+    var end = len(s)
+    while end > first[0].end - first[0].begin {
+      var candidate = try rx.captures(anchored, v.slice(s, 0, end))
+      if len(candidate) > 0 and candidate[0].end - candidate[0].begin >= first[0].end - first[0].begin {
+        first = candidate
+      }
+      end -= 1
+    }
+  }
+  return first
+}
+
+fn collect(mode: String, s: String, names: Value, flags: String, rule: Regex, following: Regex, context: Bool) -> Value {
+  let global = flags.contains("g")
+  let nonempty = flags.contains("n")
+  let longest = flags.contains("l")
+  if mode == "test" and not nonempty { return v.flag(rx.is_match(rule, s)) }
+  var result = v.make("stream")
+  let size = len(s)
+  var cursor = 0
+  var previous = 0
+  var base = 0
+  var remaining = s + ""
+  while cursor <= size {
+    // Retain a preceding scalar for ^, word boundaries and lookbehind when
+    // searching a suffix. The prefix is excluded from the result.
+    let prefix = if context and cursor > 0 { 1 } else { 0 }
+    let next_base = cursor - prefix
+    if next_base > base {
+      // Dropping a short consumed prefix avoids rebuilding the longer suffix
+      // scalar by scalar for every global match.
+      if next_base - base <= size - next_base {
+        remaining = remaining.replace(v.slice(s, base, next_base), "")
+      } else { remaining = v.slice(s, next_base, size) }
+      base = next_base
+    }
+    var caps: List[Capture] = []
+    if prefix == 1 {
+      match search(following, remaining, names, longest, prefix) {
+        Ok(found) => { caps = found }
+        Err(e) => { return failure(e.message) }
+      }
+    } else {
+      match search(rule, remaining, names, longest, prefix) {
+        Ok(found) => { caps = found }
+        Err(e) => { return failure(e.message) }
+      }
+    }
+    if len(caps) == 0 { break }
+    let begin = base + caps[0].begin + prefix
+    let end = base + caps[0].end
+    cursor = end
+    if begin == end {
+      cursor += 1
+      if nonempty { continue }
+    }
+    if mode == "test" { return v.flag(true) }
+    if mode == "split" or mode == "splits" {
+      v.push(mut result, v.str(v.slice(s, previous, begin)))
+      previous = end
+    } else {
+      v.push(mut result, render(mode, caps, names, base, prefix))
+    }
+    if not global { break }
+  }
+  if mode == "test" { return v.flag(false) }
+  if mode == "split" or mode == "splits" { v.push(mut result, v.str(v.slice(s, previous, size))) }
+  if mode == "split" or mode == "_match_impl" { return result with { kind: "array" } }
+  return result
+}
+
+export fn run(mode: String, x: Value, pattern: Value, mods: Value, global: Bool) -> Value {
+  if x.kind != "string" { return v.make("error", fmt.describe(x) + " cannot be matched, as it is not a string") }
+  if pattern.kind != "string" { return v.make("error", fmt.describe(pattern) + " is not a string") }
+  if mods.kind != "null" and mods.kind != "string" { return v.make("error", fmt.describe(mods) + " is not a string") }
+  var flags = mods.text + ""
+  var i = 0
+  while i < len(flags) {
+    if not "gixmspln".contains(flags[i]) { return v.make("error", flags + " is not a valid modifier string") }
+    i += 1
+  }
+  if global { flags += "g" }
+  let names = translate(pattern.text, flags)
+  if names.kind == "error" { return names }
+  let p = names.text
+  let context = p.contains("^") or p.contains("\\b") or p.contains("\\B") or p.contains("(?<")
+  match rx.compile(p) {
+    Err(e) => failure(e.message)
+    Ok(rule) => {
+      if context and (flags.contains("g") or flags.contains("n")) {
+        return match rx.compile("(?s:.)(?:" + p + ")") {
+          Ok(following) => collect(mode, x.text, names, flags, rule, following, true)
+          Err(e) => failure(e.message)
+        }
+      }
+      collect(mode, x.text, names, flags, rule, rule, false)
+    }
+  }
+}

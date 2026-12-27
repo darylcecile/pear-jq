@@ -1,0 +1,375 @@
+module modules
+
+import std.data as data
+import std.env as env
+import std.files.{Files}
+import value as v
+import value.{Value}
+import parser as parser
+import json as json
+
+class Linker {
+  construct(dirs: Value, loaded: Value, definitions: Value) {}
+}
+
+fn basename(path: String) -> Value {
+  if path.contains("\0") { return v.make("error", "Module path contains a NUL byte") }
+  if path.contains("\\") {
+    return v.make("error", "Modules must be named by relative paths using '/', not '\\' (" + path + ")")
+  }
+  var last = ""
+  var first = true
+  match path.split("/") {
+    Err(e) => { return v.make("error", e.message) }
+    Ok(parts) => {
+      for part in parts {
+        if part == ".." {
+          return v.make("error", "Relative paths to modules may not traverse to parent directories (" + path + ")")
+        }
+        if not first and last == part {
+          return v.make("error", "module names must not have equal consecutive components: " + path)
+        }
+        last = part
+        first = false
+      }
+    }
+  }
+  return v.str(last)
+}
+
+fn dirname(path: String) -> String {
+  var i = len(path)
+  while i > 0 and path[i - 1] != "/" { i -= 1 }
+  if i == 0 { return "." }
+  return v.slice(path, 0, (i - 1).max(1))
+}
+
+// Nested relative searches can reach the same file with additional ./ or ../
+// components. Keep the spelling for filesystem access, but share a cache key.
+fn cacheKey(path: String) -> String {
+  var stack: Map[Nat, String] = {}
+  var n = 0
+  match path.split("/") {
+    Err(_) => { return path + "" }
+    Ok(parts) => {
+      for part in parts {
+        if part == "" or part == "." { continue }
+        if part == ".." and n > 0 and stack[n - 1] != ".." {
+          n -= 1
+        } else {
+          stack[n] = part
+          n += 1
+        }
+      }
+    }
+  }
+  var key = if path.starts_with("/") { "" } else { "." }
+  var i = 0
+  while i < n {
+    key = key + "/" + stack[i]
+    i += 1
+  }
+  return key
+}
+
+fn home() -> String {
+  match env.get("HOME") {
+    Ok(dir) => dir.use()
+    Err(_) => ""
+  }
+}
+
+// Explicit -L directories replace the default module search path.
+fn libraryDirs(dirs: Value) -> Value {
+  var paths = dirs with {}
+  if len(paths.items) == 0 { v.push(mut paths, v.str("~/.jq")) }
+  paths
+}
+
+fn searchDirs(origin: String, dirs: Value, metadata: Value) -> Value {
+  var paths = v.make("array")
+  if not ("search" in metadata.items) {
+    v.push(mut paths, v.str("."))
+    for dir in data.values(dirs.items) { v.push(mut paths, dir) }
+    return paths
+  }
+  let search = v.get(metadata, "search")
+  var entries = v.make("array")
+  if search.kind == "array" { entries = search } else { v.push(mut entries, search) }
+  for entry in data.values(entries.items) {
+    if entry.kind != "string" { continue }
+    if entry.text.starts_with("/") or entry.text.starts_with("~/") or entry.text == "." or origin == "" {
+      v.push(mut paths, entry)
+    } else {
+      v.push(mut paths, v.str(origin + "/" + entry.text))
+    }
+  }
+  return paths
+}
+
+fn findFile(name: String, suffix: String, paths: Value) -> Value uses Files {
+  let base = basename(name)
+  if base.kind == "error" { return base }
+  var reason = ""
+  for dir in data.values(paths.items) {
+    if dir.kind != "string" or dir.text == "" { continue }
+    var directory = dir.text + ""
+    if directory.starts_with("~/") {
+      let parent = home()
+      if parent == "" {
+        reason = " (Could not expand " + directory + ". (Could not find home directory.))"
+        continue
+      }
+      directory = parent + v.slice(directory, 1, len(directory))
+    }
+    let root = directory + "/" + name
+    for stem in [root, root + "/jq/main", root + "/" + base.text] {
+      let path = stem + suffix
+      match Files.exists(path) {
+        Ok(found) => { if found { return v.str(path) } }
+        Err(e) => { return v.make("error", path + ": " + e.message) }
+      }
+    }
+  }
+  return v.make("error", "module not found: " + name + reason)
+}
+
+fn dataLiteral(text: String, raw: Bool) -> Value {
+  var result = v.make("literal")
+  if raw {
+    v.push(mut result, v.str(text))
+    return result
+  }
+  var values = v.make("array")
+  var pos = 0
+  while pos < len(text) {
+    let item = json.parse(text, mut pos)
+    if item.kind == "error" { return item }
+    if item.kind == "eof" { break }
+    v.push(mut values, item)
+  }
+  v.push(mut result, values)
+  return result
+}
+
+fn signature(name: String, params: Value) -> String {
+  name + "/" + len(params.items).to_string()
+}
+
+fn importParts(node: Value) -> (Value, Value, Value) {
+  let rest = if node.kind == "include" { 0 } else { 1 }
+  let alias = if rest == 0 { v.make("null") } else { v.at(node, 0) }
+  let options = v.at(node, rest + 1)
+  return (alias, options, v.at(node, rest))
+}
+
+// Inspect only the requested library. Its dependencies can be absent or cyclic.
+export fn meta(x: Value, origin: String, dirs: Value) -> Value uses Files {
+  if x.kind != "string" { return v.make("error", "modulemeta input module name must be a string") }
+  let path = findFile(x.text, ".jq", libraryDirs(dirs))
+  if path.kind == "error" { return path }
+  var info = v.make("null")
+  var node = match Files.read(path.text) {
+    Ok(text) => parser.parseModule(text, mut info)
+    Err(_) => { return v.make("null") }
+  }
+  var deps = v.make("array")
+  while node.kind == "import" or node.kind == "include" {
+    let (alias, options, rest) = importParts(node)
+    var dep = options with { kind: "object" }
+    if node.kind == "import" { v.put(mut dep, "as", v.str(alias.text)) }
+    v.put(mut dep, "is_data", v.flag(alias.kind == "var"))
+    v.put(mut dep, "relpath", v.str(node.text))
+    v.push(mut deps, dep)
+    node = rest
+  }
+  var defs = v.make("array")
+  var seen: Map[String, Bool] = {}
+  while node.kind == "def" {
+    let key = signature(node.text, v.at(node, 0))
+    if not (key in seen) {
+      data.put(mut seen, key, true)
+      v.push(mut defs, v.str(key))
+    }
+    node = v.at(node, 2)
+  }
+  if node.kind != "null" { return v.make("null") }
+  v.put(mut info, "deps", deps)
+  v.put(mut info, "defs", defs)
+  return info
+}
+
+fn bindPattern(pattern: Value, names: Value, mut local: Value) -> Value {
+  var result = v.make(pattern.kind, pattern.text)
+  if pattern.kind == "var" {
+    v.put(mut local, "$" + pattern.text, v.make("null"))
+  } else if pattern.kind == "pair" {
+    v.push(mut result, rewrite(v.at(pattern, 0), names))
+    v.push(mut result, bindPattern(v.at(pattern, 1), names, mut local))
+  } else {
+    for part in data.values(pattern.items) { v.push(mut result, bindPattern(part, names, mut local)) }
+  }
+  return result
+}
+
+fn definitionBody(definition: Value, names: Value) -> Value {
+  var local = Value(names.kind, names.text, names.items)
+  let params = v.at(definition, 0)
+  for param in data.values(params.items) {
+    if param.kind == "var" { v.put(mut local, "$" + param.text, v.make("null")) }
+    v.put(mut local, param.text + "/0", v.make("null"))
+  }
+  return rewrite(v.at(definition, 1), local)
+}
+
+// References are resolved where they are declared. A later import or a local
+// binding can shadow a name without changing an earlier function's body.
+fn rewrite(node: Value, names: Value) -> Value {
+  if node.kind == "literal" { return Value(node.kind, node.text, node.items) }
+  if node.kind == "var" {
+    let binding = v.get(names, "$" + node.text)
+    if binding.kind == "literal" { return binding }
+  }
+  var result = v.make(node.kind, node.text)
+  if node.kind == "call" {
+    let target = v.get(names, signature(node.text, node))
+    if target.kind == "string" { result.text = target.text }
+  }
+  if node.kind == "def" {
+    var local = Value(names.kind, names.text, names.items)
+    let params = v.at(node, 0)
+    v.put(mut local, signature(node.text, params), v.make("null"))
+    v.push(mut result, params)
+    v.push(mut result, definitionBody(node, local))
+    v.push(mut result, rewrite(v.at(node, 2), local))
+  } else if node.kind in ["bind", "reduce", "foreach"] {
+    var local = Value(names.kind, names.text, names.items)
+    v.push(mut result, rewrite(v.at(node, 0), names))
+    v.push(mut result, bindPattern(v.at(node, 1), names, mut local))
+    if node.kind != "bind" { v.push(mut result, rewrite(v.at(node, 2), names)) }
+    while len(result.items) < len(node.items) {
+      let child = v.at(node, len(result.items))
+      v.push(mut result, rewrite(child, local))
+    }
+  } else {
+    for child in data.values(node.items) { v.push(mut result, rewrite(child, names)) }
+  }
+  return result
+}
+
+// jq's linker prints a blank line before the compile error count.
+fn linkError(message: String) -> Value {
+  v.make("error", message + "\n\n")
+}
+
+fn loadLibrary(path: String, mut linker: Linker, optional: Bool = false) -> Value uses Files {
+  let identity = cacheKey(path)
+  let cached = v.get(linker.loaded, identity)
+  if cached.kind == "loading" { return linkError("circular import of " + path) }
+  if cached.kind != "null" { return cached }
+  let tree = match Files.read(path) {
+    Ok(text) => parser.parse(text)
+    Err(e) => {
+      if optional { return v.make("object") }
+      return v.make("error", path + ": " + e.message)
+    }
+  }
+  if tree.kind == "error" { return v.make("error", tree.text.replace("<top-level>", path)) }
+  v.put(mut linker.loaded, identity, v.make("loading"))
+  var names = v.make("object")
+  var node = dependencies(tree, dirname(path), mut names, mut linker)
+  if node.kind == "error" { return node }
+  var symbols = v.make("object")
+  while node.kind == "def" {
+    let params = v.at(node, 0)
+    let key = signature(node.text, params)
+    // '#' cannot occur in a jq identifier, so private names cannot leak.
+    let target = "#" + len(linker.definitions.items).to_string() + ":" + node.text
+    v.put(mut names, key, v.str(target))
+    v.put(mut symbols, key, v.str(target))
+    var definition = v.make("def", target)
+    v.push(mut definition, params)
+    v.push(mut definition, definitionBody(node, names))
+    v.push(mut linker.definitions, definition)
+    node = v.at(node, 2)
+  }
+  if node.kind != "null" {
+    // jq 1.8.2 includes both the parser and the diagnostic prefix here.
+    return v.make("error", "jq: error: jq: error: library should only have function definitions, not a main expression")
+  }
+  v.put(mut linker.loaded, identity, symbols)
+  return symbols
+}
+
+fn enabled(metadata: Value, key: String) -> Bool {
+  let flag = v.get(metadata, key)
+  flag.kind == "boolean" and flag.text == "true"
+}
+
+fn dependencies(tree: Value, origin: String, mut names: Value, mut linker: Linker) -> Value uses Files {
+  var node = Value(tree.kind, tree.text, tree.items)
+  while node.kind == "import" or node.kind == "include" {
+    let (alias, metadata, rest) = importParts(node)
+    let optional = enabled(metadata, "optional")
+    let suffix = if alias.kind == "var" { ".json" } else { ".jq" }
+    let path = findFile(node.text, suffix, searchDirs(origin, linker.dirs, metadata))
+    node = rest
+    if path.kind == "error" {
+      if optional { continue }
+      return linkError(path.text)
+    }
+    if alias.kind == "var" {
+      let raw = enabled(metadata, "raw")
+      let literal = match Files.read(path.text) {
+        Ok(text) => dataLiteral(text, raw)
+        Err(e) => v.make("error", e.message)
+      }
+      if literal.kind == "error" {
+        if optional { continue }
+        return v.make("error", "error loading data file " + path.text + ": " + literal.text)
+      }
+      v.put(mut names, "$" + alias.text, literal)
+      v.put(mut names, "$" + alias.text + "::" + alias.text, literal)
+    } else {
+      let symbols = loadLibrary(path.text, mut linker, optional)
+      if symbols.kind == "error" { return symbols }
+      let prefix = if alias.kind == "call" { alias.text + "::" } else { "" }
+      for key in data.keys(symbols.items) { v.put(mut names, prefix + key, v.get(symbols, key)) }
+    }
+  }
+  return node
+}
+
+export fn resolve(tree: Value, origin: String, dirs: Value) -> Value uses Files {
+  var body = Value(tree.kind, tree.text, tree.items)
+  if tree.kind == "error" { return body }
+  while body.kind in ["def", "include", "import"] {
+    if body.kind == "def" { body = v.at(body, 2) }
+    else if body.kind == "include" { body = v.at(body, 0) }
+    else { body = v.at(body, 1) }
+  }
+  if body.kind == "null" { return v.make("error", "Top-level program not given (try \".\")") }
+  var linker = Linker(libraryDirs(dirs), v.make("object"), v.make("array"))
+  var names = v.make("object")
+  // jq implicitly includes a readable ~/.jq file even when -L is present.
+  // A directory or a missing file contributes no definitions.
+  let parent = home()
+  if parent != "" {
+    names = loadLibrary(parent + "/.jq", mut linker, optional: true)
+    if names.kind == "error" { return names }
+  }
+  if len(names.items) == 0 and tree.kind != "include" and tree.kind != "import" {
+    return Value(tree.kind, tree.text, tree.items)
+  }
+  let main = dependencies(tree, origin, mut names, mut linker)
+  if main.kind == "error" { return main }
+  var result = rewrite(main, names)
+  var i = len(linker.definitions.items)
+  while i > 0 {
+    i -= 1
+    var definition = v.at(linker.definitions, i)
+    v.push(mut definition, result)
+    result = definition
+  }
+  return result
+}

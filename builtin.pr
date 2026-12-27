@@ -1,0 +1,741 @@
+module builtin
+
+import std.data as data
+import value as v
+import value.{ Value }
+import json as json
+import numbers as numbers
+import ops as ops
+import ordering as ordering
+import strings as strings
+import validate as validate
+import formats.{ describe, stringify }
+
+fn invalid(x: Value, reason: String) -> Value {
+  v.make("error", describe(x) + " " + reason)
+}
+
+fn invalidPair(a: Value, b: Value, reason: String) -> Value {
+  v.make("error", describe(a) + " and " + describe(b) + " " + reason)
+}
+
+fn iterable(x: Value) -> Bool {
+  x.kind == "array" or x.kind == "object"
+}
+
+fn cannotIterate(x: Value) -> Value {
+  v.make("error", "Cannot iterate over " + describe(x))
+}
+
+fn parseError(x: Value, message: String) -> Value {
+  v.make("error", message + " (while parsing '" + x.text + "')")
+}
+
+fn fromJson(x: Value) -> Value {
+  if x.kind != "string" {
+    return invalid(x, "only strings can be parsed")
+  }
+  var pos = 0
+  let parsed = json.parse(x.text, mut pos)
+  if parsed.kind == "error" {
+    return parseError(x, parsed.text)
+  }
+  if parsed.kind == "eof" {
+    return parseError(x, "Expected JSON value")
+  }
+  if pos < len(x.text) {
+    let next = json.parse(x.text, mut pos)
+    if next.kind == "error" {
+      return parseError(x, next.text)
+    }
+    if next.kind != "eof" {
+      return parseError(x, "Unexpected extra JSON values")
+    }
+  }
+  parsed
+}
+
+fn convert(x: Value, kind: String) -> Value {
+  if x.kind == kind {
+    return x with {}
+  }
+  if x.kind == "string" and kind == "boolean" and x.text in ["true", "false"] {
+    return v.flag(x.text == "true")
+  }
+  if x.kind == "string" and kind == "number" and x.text == x.text.trim() and not x.text.starts_with("\u{feff}") {
+    var pos = 0
+    let result = json.parse(x.text, mut pos)
+    if result.kind == kind and pos == len(x.text) {
+      return result
+    }
+  }
+  invalid(x, "cannot be parsed as a " + kind)
+}
+
+fn length(x: Value) -> Value {
+  if x.kind == "number" {
+    return numbers.math("abs", x, v.make("null"))
+  }
+  if x.kind == "string" {
+    return v.num(v.signed(len(x.text)))
+  }
+  if x.kind == "boolean" {
+    return invalid(x, "has no length")
+  }
+  v.num(v.signed(len(x.items)))
+}
+
+fn has(x: Value, key: Value) -> Value {
+  if x.kind == "null" {
+    return v.flag(false)
+  }
+  if x.kind == "object" and key.kind == "string" {
+    return v.flag(key.text in x.items)
+  }
+  if x.kind == "array" and key.kind == "number" {
+    let i = v.integer(key)
+    return v.flag(i >= 0 and i < v.signed(len(x.items)) and not (key.text in ["NaN", "Infinity", "-Infinity"]))
+  }
+  v.make("error", "Cannot check whether " + x.kind + " has a " + key.kind + " key")
+}
+
+fn contains(x: Value, y: Value) -> Value {
+  if x.kind != y.kind or (x.kind == "boolean" and x.text != y.text) {
+    return invalidPair(x, y, "cannot have their containment checked")
+  }
+  ops.containment(x, y)
+}
+
+fn keyValue(x: Value, key: String) -> Value {
+  if x.kind == "array" {
+    return v.make("number", key)
+  }
+  v.str(key)
+}
+
+fn keys(name: String, x: Value) -> Value {
+  if not iterable(x) {
+    return invalid(x, "has no keys")
+  }
+  var result = v.make("array")
+  let names = data.keys(x.items)
+  if x.kind == "object" and name == "keys" {
+    for key in data.sort(names) {
+      v.push(mut result, v.str(key))
+    }
+    return result
+  }
+  for key in names {
+    if name == "to_entries" {
+      var pair = v.make("object")
+      v.put(mut pair, "key", keyValue(x, key))
+      v.put(mut pair, "value", x.items[key])
+      v.push(mut result, pair)
+    } else {
+      v.push(mut result, keyValue(x, key))
+    }
+  }
+  result
+}
+
+fn entryKey(entry: Value) -> Value {
+  if entry.kind != "object" {
+    return ops.lookup(entry, v.str("key"))
+  }
+  for name in ["key", "Key", "name"] {
+    if name in entry.items and v.truth(entry.items[name]) {
+      return v.get(entry, name)
+    }
+  }
+  v.get(entry, "Name")
+}
+
+fn fromEntries(x: Value) -> Value {
+  if not iterable(x) {
+    return cannotIterate(x)
+  }
+  var result = v.make("object")
+  for entry in data.values(x.items) {
+    let key = entryKey(entry)
+    if key.kind == "error" {
+      return key
+    }
+    if key.kind != "string" {
+      return v.make("error", "Cannot use " + describe(key) + " as object key")
+    }
+    let field = if "value" in entry.items {
+      "value"
+    } else {
+      "Value"
+    }
+    v.put(mut result, key.text, v.get(entry, field))
+  }
+  result
+}
+
+fn bsearch(x: Value, target: Value) -> Value {
+  if x.kind != "array" {
+    return invalid(x, "cannot be searched from")
+  }
+  var low = 0
+  var high = len(x.items)
+  while low < high {
+    let mid = low + (high - low) / 2
+    let cmp = ops.compare(target, x.items[mid.to_string()])
+    if cmp == -2147483648 {
+      return v.make("error", "Comparison too deep")
+    }
+    if cmp == 0 {
+      return v.num(v.signed(mid))
+    }
+    if cmp < 0 {
+      high = mid
+    } else {
+      low = mid + 1
+    }
+  }
+  v.num(-1 - v.signed(low))
+}
+
+fn extreme(x: Value, by: Value, minimum: Bool) -> Value {
+  if x.kind != "array" or by.kind != "array" {
+    return invalidPair(x, by, "cannot be iterated over")
+  }
+  if len(x.items) != len(by.items) {
+    return invalidPair(x, by, "have wrong length")
+  }
+  if len(x.items) == 0 {
+    return v.make("null")
+  }
+  var best = "0"
+  var i = 1
+  while i < len(x.items) {
+    let key = i.to_string()
+    let cmp = ops.compare(by.items[key], by.items[best])
+    if cmp == -2147483648 {
+      return v.make("error", "Comparison too deep")
+    }
+    // jq chooses the first minimum and the last maximum.
+    if (cmp < 0) == minimum {
+      best = key
+    }
+    i += 1
+  }
+  v.get(x, best)
+}
+
+export fn order(name: String, x: Value, keys: Value) -> Value {
+  if name in ["min", "min_by", "max", "max_by"] {
+    return extreme(x, keys, name.starts_with("min"))
+  }
+  if x.kind != "array" or keys.kind != "array" or len(x.items) != len(keys.items) {
+    if name in ["unique", "sort"] {
+      return invalid(x, "cannot be sorted, as it is not an array")
+    }
+    return invalidPair(x, keys, "cannot be sorted, as they are not both arrays")
+  }
+  match ordering.plan(name, keys, v.make("id")) {
+    Ok(order) => ordering.array(x, order, 0, order.size)
+    Err(issue) => issue
+  }
+}
+
+fn rangeValues(args: Value) -> Value {
+  let arity = len(args.items)
+  let begin = if arity == 1 {
+    v.num(0)
+  } else {
+    v.at(args, 0)
+  }
+  let end = v.at(args, (arity - 1).min(1))
+  let step = if arity == 3 {
+    v.at(args, 2)
+  } else {
+    v.num(1)
+  }
+  if arity < 3 and (begin.kind != "number" or end.kind != "number") {
+    return v.make("error", "Range bounds must be numeric")
+  }
+  var result = v.make("stream")
+  let direction = ops.compare(step, v.num(0))
+  if direction == 0 {
+    return result
+  }
+  var current = begin with {}
+  while (direction > 0 and ops.compare(current, end) < 0) or (direction < 0 and ops.compare(current, end) > 0) {
+    v.push(mut result, current)
+    let next = ops.binary("+", current, step)
+    if next.kind == "error" {
+      return next
+    }
+    if current.kind == next.kind and current.text == next.text {
+      break
+    }
+    current = next
+  }
+  result
+}
+
+fn reverse(x: Value) -> Value {
+  var result = v.make("array")
+  if x.kind != "array" {
+    let size = length(x)
+    if size.kind == "error" {
+      return size
+    }
+    if numbers.compare(size, v.num(0)) <= 0 {
+      return result
+    }
+    return ops.lookup(x, numbers.binary("-", size, v.num(1)))
+  }
+  var i = len(x.items)
+  while i > 0 {
+    i -= 1
+    v.push(mut result, x.items[i.to_string()])
+  }
+  result
+}
+
+fn aggregate(name: String, x: Value) -> Value {
+  if not iterable(x) {
+    return cannotIterate(x)
+  }
+  var result = v.make("null")
+  for key in data.keys(x.items) {
+    let item = x.items[key]
+    if name != "add" {
+      if v.truth(item) == (name == "any") {
+        return v.flag(name == "any")
+      }
+    } else if result.kind == "array" and item.kind == "array" {
+      for part in data.values(item.items) {
+        v.push(mut result, part)
+      }
+    } else if result.kind == "object" and item.kind == "object" {
+      for field in data.keys(item.items) {
+        v.put(mut result, field, item.items[field])
+      }
+    } else {
+      result = ops.binary("+", result, item)
+      if result.kind == "error" {
+        return result
+      }
+    }
+  }
+  if name == "add" {
+    return result
+  }
+  v.flag(name == "all")
+}
+
+fn flattenInto(x: Value, depth: Value, mut result: Value) -> Value {
+  let descend = ops.compare(depth, v.num(0)) != 0
+  for key in data.keys(x.items) {
+    let item = x.items[key]
+    if descend and item.kind == "array" {
+      let next = ops.binary("-", depth, v.num(1))
+      if next.kind == "error" {
+        return next
+      }
+      let status = flattenInto(item, next, mut result)
+      if status.kind == "error" {
+        return status
+      }
+    } else {
+      v.push(mut result, item)
+    }
+  }
+  v.make("null")
+}
+
+fn flatten(name: String, x: Value, args: Value) -> Value {
+  let depth = if len(args.items) == 0 {
+    v.num(-1)
+  } else {
+    v.at(args, 0)
+  }
+  if name == "flatten" and len(args.items) > 0 and ops.compare(depth, v.num(0)) < 0 {
+    return v.make("error", "flatten depth must not be negative")
+  }
+  if not iterable(x) {
+    return cannotIterate(x)
+  }
+  var result = v.make("array")
+  let status = flattenInto(x, depth, mut result)
+  if status.kind == "error" {
+    return status
+  }
+  result
+}
+
+fn transpose(x: Value) -> Value {
+  if not iterable(x) {
+    return cannotIterate(x)
+  }
+  let rows = data.values(x.items)
+  var width = 0
+  for row in rows {
+    let size = length(row)
+    if size.kind == "error" {
+      return size
+    }
+    if numbers.compare(size, v.num(0)) > 0 {
+      width = width.max(v.nat(v.integer(size)).max(1))
+    }
+  }
+  var result = v.make("array")
+  var i = 0
+  while i < width {
+    var column = v.make("array")
+    for row in rows {
+      if row.kind != "array" and row.kind != "null" {
+        return ops.lookup(row, v.num(v.signed(i)))
+      }
+      v.push(mut column, v.at(row, i))
+    }
+    v.push(mut result, column)
+    i += 1
+  }
+  result
+}
+
+// Only complete combinations are copied into the output stream. Each branch
+// overwrites its own slot in the same tuple before visiting the next row.
+fn product(x: Value, repeated: Bool, depth: Nat, count: Nat, mut tuple: Value, mut result: Value) {
+  if depth == count {
+    v.push(mut result, tuple)
+    return
+  }
+  let slot = depth.to_string()
+  if repeated {
+    for key in data.keys(x.items) {
+      v.put(mut tuple, slot, x.items[key])
+      product(x, true, depth + 1, count, mut tuple, mut result)
+    }
+  } else {
+    let row = x.items[slot]
+    for key in data.keys(row.items) {
+      v.put(mut tuple, slot, row.items[key])
+      product(x, false, depth + 1, count, mut tuple, mut result)
+    }
+  }
+}
+
+fn combinations(x: Value, args: Value) -> Value {
+  var result = v.make("stream")
+  let repeated = len(args.items) == 1
+  var count = 0
+  if repeated {
+    let times = v.at(args, 0)
+    if times.kind != "number" {
+      return v.make("error", "Range bounds must be numeric")
+    }
+    if numbers.compare(v.num(0), times) < 0 {
+      if not iterable(x) {
+        return cannotIterate(x)
+      }
+      if len(x.items) == 0 {
+        return result
+      }
+      count = v.nat(v.integer(numbers.math("ceil", times, v.make("null"))))
+    }
+  } else if x.kind == "array" {
+    for row in data.values(x.items) {
+      if not iterable(row) {
+        return cannotIterate(row)
+      }
+      if len(row.items) == 0 {
+        return result
+      }
+      count += 1
+    }
+  } else {
+    let size = length(x)
+    if size.kind == "error" {
+      return size
+    }
+    if numbers.compare(size, v.num(0)) != 0 {
+      return ops.lookup(x, v.num(0))
+    }
+  }
+  var tuple = v.make("array")
+  product(x, repeated, 0, count, mut tuple, mut result)
+  result
+}
+
+fn walk(name: String, x: Value, path: Value, mut result: Value) {
+  if name == "paths" and len(path.items) > 0 {
+    v.push(mut result, path)
+  }
+  if name == "recurse" {
+    v.push(mut result, x)
+  }
+  let names = if iterable(x) {
+    data.keys(x.items)
+  } else {
+    data.list[String]()
+  }
+  for key in names {
+    var child = path with {}
+    v.push(mut child, keyValue(x, key))
+    walk(name, x.items[key], child, mut result)
+  }
+  if name == "tostream" {
+    var event = v.make("array")
+    if len(names) == 0 {
+      v.push(mut event, path)
+      v.push(mut event, x)
+    } else {
+      var last = path with {}
+      v.push(mut last, keyValue(x, names[len(names) - 1]))
+      v.push(mut event, last)
+    }
+    v.push(mut result, event)
+  }
+}
+
+fn traverse(name: String, x: Value) -> Value {
+  var result = v.make("stream")
+  walk(name, x, v.make("array"), mut result)
+  result
+}
+
+fn selectType(name: String, x: Value) -> Value {
+  let keep = match name {
+    "arrays" => x.kind == "array"
+    "objects" => x.kind == "object"
+    "iterables" => iterable(x)
+    "scalars" => not iterable(x)
+    "numbers" => x.kind == "number"
+    "strings" => x.kind == "string"
+    "booleans" => x.kind == "boolean"
+    "nulls" => x.kind == "null"
+    "values" => x.kind != "null"
+    "normals" => v.truth(numbers.math("isnormal", x, v.make("null")))
+    "finites" => v.truth(numbers.math("isfinite", x, v.make("null")))
+    _ => {
+      return v.make("unknown")
+    }
+  }
+  if keep {
+    return x with {}
+  }
+  v.make("stream")
+}
+
+fn raise(message: Value) -> Value {
+  var result = v.make("error", stringify(message))
+  v.push(mut result, message)
+  result
+}
+
+fn haltError(x: Value, status: Value) -> Value {
+  if status.kind != "number" {
+    return invalid(x, "halt_error/1: number required")
+  }
+  var result = v.make("halt", v.integer(status).to_string())
+  // A halt cannot be caught. Keep only the stderr text so unwinding the
+  // evaluator never copies or recursively drops a deeply nested message.
+  if x.kind == "string" {
+    v.push(mut result, x)
+  } else if x.kind != "null" {
+    v.push(mut result, v.str(json.dump(x, "", false, false) + "\n"))
+  }
+  result
+}
+
+fn negate(x: Value) -> Value {
+  if x.kind != "number" {
+    return invalid(x, "cannot be negated")
+  }
+  if x.text.starts_with("-") {
+    return x with { text: v.slice(x.text, 1, len(x.text)) }
+  }
+  // Decimal negation keeps zero positive and preserves its scale. Computed
+  // numbers use binary64, where negating positive zero produces negative zero.
+  if not x.computed and x.text.starts_with("0") and numbers.compare(x, v.make("number", "0")) == 0 {
+    return x with {}
+  }
+  if x.text == "NaN" {
+    return x with {}
+  }
+  x with { text: "-" + x.text }
+}
+
+fn simple(name: String, x: Value) -> Value {
+  if name == "type" {
+    return v.str(x.kind)
+  }
+  if name == "length" {
+    return length(x)
+  }
+  if name == "not" {
+    return v.flag(not v.truth(x))
+  }
+  if name == "empty" {
+    return v.make("stream")
+  }
+  if name == "fromjson" {
+    return fromJson(x)
+  }
+  if name == "tonumber" {
+    return convert(x, "number")
+  }
+  if name == "toboolean" {
+    return convert(x, "boolean")
+  }
+  if name in ["keys", "keys_unsorted", "to_entries"] {
+    return keys(name, x)
+  }
+  if name == "from_entries" {
+    return fromEntries(x)
+  }
+  if name in ["sort", "unique", "min", "max"] {
+    return order(name, x, x)
+  }
+  if name in ["add", "any", "all"] {
+    return aggregate(name, x)
+  }
+  if name == "first" {
+    return ops.lookup(x, v.num(0))
+  }
+  if name == "last" {
+    return ops.lookup(x, v.num(-1))
+  }
+  if name == "reverse" {
+    return reverse(x)
+  }
+  if name == "transpose" {
+    return transpose(x)
+  }
+  if name in ["paths", "recurse", "tostream"] {
+    return traverse(name, x)
+  }
+  if name == "_negate" {
+    return negate(x)
+  }
+  if name == "abs" and x.kind in ["boolean", "null"] {
+    return negate(x)
+  }
+  if name == "error" {
+    return raise(x)
+  }
+  if name == "halt" {
+    return v.make("halt", "0")
+  }
+  if name == "halt_error" {
+    return haltError(x, v.num(5))
+  }
+  if name == "builtins" {
+    return validate.names()
+  }
+  if name == "have_decnum" or name == "have_literal_numbers" {
+    return v.flag(true)
+  }
+  let selection = selectType(name, x)
+  if selection.kind != "unknown" {
+    return selection
+  }
+  numbers.math(name, x, v.make("null"))
+}
+
+fn parameterized(name: String, x: Value, arg: Value) -> Value {
+  if name == "has" {
+    return has(x, arg)
+  }
+  if name == "in" {
+    return has(arg, x)
+  }
+  if name == "contains" {
+    return contains(x, arg)
+  }
+  if name == "inside" {
+    return contains(arg, x)
+  }
+  if name == "nth" {
+    return ops.lookup(x, arg)
+  }
+  if name == "bsearch" {
+    return bsearch(x, arg)
+  }
+  if name == "getpath" {
+    return ops.getpath(x, arg)
+  }
+  if name == "delpaths" {
+    return ops.delpaths(x, arg)
+  }
+  if name == "error" {
+    return raise(arg)
+  }
+  if name == "halt_error" {
+    return haltError(x, arg)
+  }
+  if name in ["_sort_by_impl", "_unique_by_impl", "_group_by_impl", "_min_by_impl", "_max_by_impl"] {
+    return order(v.slice(name, 1, len(name) - 5), x, arg)
+  }
+  v.make("unknown")
+}
+
+fn twoArgs(name: String, x: Value, a: Value, b: Value) -> Value {
+  if name == "setpath" {
+    return ops.setpath(x, a, b)
+  }
+  let op = match name {
+    "_plus" => "+"
+    "_minus" => "-"
+    "_multiply" => "*"
+    "_divide" => "/"
+    "_mod" => "%"
+    "_equal" => "=="
+    "_notequal" => "!="
+    "_less" => "<"
+    "_lesseq" => "<="
+    "_greater" => ">"
+    "_greatereq" => ">="
+    _ => ""
+  }
+  if op != "" {
+    return ops.binary(op, a, b)
+  }
+  numbers.math(name, a, b)
+}
+
+fn dataBuiltin(name: String, x: Value, args: Value) -> Value {
+  let arity = len(args.items)
+  if name == "range" and arity > 0 and arity <= 3 {
+    return rangeValues(args)
+  }
+  if name == "combinations" and arity <= 1 {
+    return combinations(x, args)
+  }
+  if (name == "flatten" or name == "_flatten") and arity <= 1 {
+    return flatten(name, x, args)
+  }
+  if arity == 0 {
+    return simple(name, x)
+  }
+  if arity == 1 {
+    return parameterized(name, x, args.items["0"])
+  }
+  if arity == 2 {
+    return twoArgs(name, x, args.items["0"], args.items["1"])
+  }
+  if name == "fma" and arity == 3 {
+    for item in data.values(args.items) {
+      if item.kind != "number" {
+        return invalid(item, "number required")
+      }
+    }
+    let product = numbers.binary("*", args.items["0"], args.items["1"])
+    return numbers.binary("+", product, args.items["2"])
+  }
+  v.make("unknown")
+}
+
+export fn apply(name: String, x: Value, args: Value) -> Value {
+  let result = dataBuiltin(name, x, args)
+  if result.kind == "unknown" {
+    return strings.apply(name, x, args)
+  }
+  result
+}

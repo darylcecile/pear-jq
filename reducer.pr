@@ -1,0 +1,300 @@
+module reducer
+
+import std.data as data
+import std.files.{Files}
+import std.json as doc
+import std.maths as m
+import input as input
+import ops as ops
+import packed as packed
+import session as session
+import session.{Session}
+import value as v
+import value.{Value}
+
+// Reserve 2^53 for values that require jq's normal numeric representation.
+fn outside() -> Int { 9007199254740992 }
+
+fn exact(n: Int) -> Int {
+  if -outside() < n < outside() { return n }
+  outside()
+}
+
+fn integer(x: Value) -> Int {
+  if x.kind != "number" or x.text == "-0" { return outside() }
+  match x.text.to_int() {
+    Ok(n) => exact(n)
+    Err(_) => outside()
+  }
+}
+
+fn opcode(op: String) -> Nat {
+  match op {
+    "+" => 1
+    "-" => 2
+    "*" => 3
+    "/" => 4
+    "%" => 5
+    _ => 0
+  }
+}
+
+// Both operands are in the safe interval, so a sum or difference fits Int.
+// Keep signed zero and inexact division on the ordinary binary64 path.
+fn checked(code: Nat, a: Int, b: Int) -> Int {
+  if a == outside() or b == outside() { return outside() }
+  if code == 1 { return exact(a + b) }
+  if code == 2 { return exact(a - b) }
+  if code == 3 {
+    if (a == 0 and b < 0) or (b == 0 and a < 0) { return outside() }
+    if b == 0 or m.abs(a) <= (outside() - 1) / m.abs(b) { return a * b }
+  }
+  if code == 4 and b != 0 and a % b == 0 and (a != 0 or b > 0) { return a / b }
+  if code == 5 and b != 0 { return a % b }
+  outside()
+}
+
+class Accumulator {
+  construct(op: String, code: Nat, total: Int, boxed: Value, changed: Bool = false) {}
+}
+
+// Until the first arithmetic update, preserve the seed's literal precision.
+fn result(acc: Accumulator) -> Value {
+  if acc.changed { return v.num(acc.total) }
+  acc.boxed with {}
+}
+
+fn advance(mut acc: Accumulator, n: Int) -> Bool {
+  let next = checked(acc.code, acc.total, n)
+  if next == outside() { return false }
+  acc.total = next
+  acc.changed = true
+  true
+}
+
+fn combine(mut acc: Accumulator, rhs: Value) -> Bool {
+  if advance(mut acc, integer(rhs)) { return true }
+  let next = ops.binary(acc.op, result(acc), rhs)
+  acc.total = integer(next)
+  acc.changed = false
+  acc.boxed = v.owned(take next)
+  acc.boxed.kind != "error"
+}
+
+fn record(mut acc: Accumulator, row: Value, key: Value) -> Bool {
+  if key.kind == "null" { return combine(mut acc, row) }
+  if row.kind == "object" and key.text in row.items {
+    return combine(mut acc, row.items[key.text])
+  }
+  combine(mut acc, ops.lookup(row, key))
+}
+
+fn packedInteger(item: doc.Value) -> Int {
+  match item.as_int() {
+    Ok(n) => exact(n)
+    Err(_) => outside()
+  }
+}
+
+fn packedOperand(row: doc.Value, key: Value) -> Int {
+  if key.kind == "null" { return packedInteger(row) }
+  match row.field(key.text) {
+    Ok(item) => packedInteger(item)
+    Err(_) => outside()
+  }
+}
+
+// select_field validates the whole row. Only an integer token can pass
+// to_int, and signed zero must stay on the ordinary jq path.
+fn selectedInteger(text: String, name: String) -> Int {
+  let token = match doc.select_field(text, name, duplicates: "last") {
+    Ok(value) => value
+    Err(_) => { return outside() }
+  }
+  if token == "-0" { return outside() }
+  match token.to_int() {
+    Ok(n) => exact(n)
+    Err(_) => outside()
+  }
+}
+
+// Commit only the exact integer prefix. The ordinary reader still owns the
+// first line that needs jq parsing, a different value type or an error.
+fn batch(mut acc: Accumulator, key: Value, mut ctx: Session) {
+  let end = session.batchEnd(ctx)
+  var index = ctx.reader.src.index
+  if index == end or acc.total == outside() { return }
+  let code = acc.code
+  var total = acc.total
+  while index < end {
+    let text = ctx.reader.src.lines[index]
+    let n = if key.kind == "string" {
+      selectedInteger(text, key.text)
+    } else {
+      if not packed.eligible(text, ctx.reader.exponent) { break }
+      match doc.parse(text) {
+        Ok(row) => packedInteger(row)
+        Err(_) => outside()
+      }
+    }
+    let next = checked(code, total, n)
+    if next == outside() { break }
+    total = next
+    index += 1
+  }
+  if index > ctx.reader.src.index {
+    acc.total = total
+    acc.changed = true
+    session.advance(mut ctx, index)
+  }
+}
+
+fn inputs(mut acc: Accumulator, key: Value, mut ctx: Session) -> Value uses Files {
+  while true {
+    batch(mut acc, key, mut ctx)
+    let row = session.read(mut ctx, explicit: true, packedInput: true)
+    if row.kind == "eof" { break }
+    if row.kind == "error" { return row }
+    if row.kind == "packed" {
+      if advance(mut acc, packedOperand(ctx.reader.document, key)) { continue }
+      // The reader has already advanced. Expand this same record exactly once.
+      if not record(mut acc, input.expand(ctx.reader), key) { break }
+    } else {
+      let ok = record(mut acc, row, key)
+      if row.deep { v.release(take row) }
+      if not ok { break }
+    }
+  }
+  result(acc)
+}
+
+fn each(mut acc: Accumulator, items: Value, key: Value) -> Value {
+  if items.kind != "array" and items.kind != "object" { return v.make("unknown") }
+  for k in data.keys(items.items) {
+    if not record(mut acc, items.items[k], key) { break }
+  }
+  result(acc)
+}
+
+fn bound(expr: Value, x: Value, env: Value) -> Int {
+  if expr.kind == "literal" { return integer(expr.items["0"]) }
+  if expr.kind == "id" { return integer(x) }
+  if expr.kind == "var" and expr.text in env.items { return integer(env.items[expr.text]) }
+  if expr.kind == "neg" and expr.items["0"].kind == "literal" {
+    let n = integer(expr.items["0"].items["0"])
+    if n != outside() and n != 0 { return -n }
+  }
+  outside()
+}
+
+fn unitFold(first: Int, stop: Int, seed: Int, add: Bool) -> Int {
+  if seed == outside() or first >= stop { return outside() }
+  // Bound every partial sum before the loop. Dividing the available room
+  // avoids overflowing Int when both the range and its terms are large.
+  let room = outside() - 1 - m.abs(seed)
+  let largest = m.abs(first).max(m.abs(stop))
+  if stop - first > room / largest { return outside() }
+  var total = seed
+  if add {
+    for i in data.range(first, stop) { total += i }
+  } else {
+    for i in data.range(first, stop) { total -= i }
+  }
+  total
+}
+
+fn rangeFold(mut acc: Accumulator, source: Value, x: Value, env: Value) -> Value {
+  let arity = len(source.items)
+  if arity < 1 or arity > 3 { return v.make("unknown") }
+  var i: Int = 0
+  var stop = bound(source.items["0"], x, env)
+  var step: Int = 1
+  if arity >= 2 {
+    i = stop
+    stop = bound(source.items["1"], x, env)
+  }
+  if arity == 3 { step = bound(source.items["2"], x, env) }
+  if i == outside() or stop == outside() or step == outside() { return v.make("unknown") }
+  let code = acc.code
+  if (code == 1 or code == 2) and (step == 1 or step == -1) {
+    // Negating descending terms preserves their order and swaps + with -.
+    let sum = if step == 1 {
+      unitFold(i, stop, acc.total, code == 1)
+    } else {
+      unitFold(-i, -stop, acc.total, code == 2)
+    }
+    if sum != outside() { return v.num(sum) }
+  }
+  // Keep the counter and total in scalar locals. Updating an object field on
+  // each iteration boxes the integer even when no jq Value is needed.
+  let first = i
+  let limit = outside() - 1
+  var total = acc.total
+  if total != outside() {
+    while (step > 0 and i < stop) or (step < 0 and i > stop) {
+      let next = match code {
+        1 => total + i
+        2 => total - i
+        _ => checked(code, total, i)
+      }
+      if next < -limit or next > limit { break }
+      total = next
+      i += step
+    }
+  }
+  if i != first {
+    acc.total = total
+    acc.changed = true
+  }
+  // Resume at the first inexact operation without repeating the prefix.
+  while (step > 0 and i < stop) or (step < 0 and i > stop) {
+    if not combine(mut acc, v.num(i)) { break }
+    i += step
+  }
+  result(acc)
+}
+
+// Only accept a single bound variable or a literal field of that variable.
+// A null key means the variable itself, including when the field name is empty.
+fn operand(expr: Value, name: String) -> Value {
+  if expr.kind == "var" and expr.text == name { return v.make("null") }
+  if expr.kind == "index" and expr.text == "" {
+    let base = expr.items["0"]
+    let field = expr.items["1"]
+    if base.kind == "var" and base.text == name and field.kind == "literal" and field.items["0"].kind == "string" {
+      return v.at(field, 0)
+    }
+  }
+  v.make("unknown")
+}
+
+export fn run(tree: Value, seed: Value, x: Value, env: Value, mut ctx: Session) -> Value uses Files {
+  if tree.kind != "reduce" or seed.kind != "number" or tree.items["1"].kind != "var" { return v.make("unknown") }
+  let update = tree.items["3"]
+  if update.kind != "binary" or update.items["0"].kind != "id" { return v.make("unknown") }
+  let code = opcode(update.text)
+  if code == 0 { return v.make("unknown") }
+  let key = operand(update.items["1"], tree.items["1"].text)
+  if key.kind == "unknown" { return key }
+  var acc = Accumulator(update.text, code, integer(seed), seed)
+  let source = tree.items["0"]
+  if source.kind == "each" {
+    let base = source.items["0"]
+    if base.kind == "id" { return each(mut acc, x, key) }
+    if base.kind == "var" and base.text in env.items { return each(mut acc, env.items[base.text], key) }
+    if base.kind == "index" and base.items["0"].kind == "id" and x.kind == "object" {
+      let field = base.items["1"]
+      if field.kind == "literal" and field.items["0"].kind == "string" and field.items["0"].text in x.items {
+        return each(mut acc, x.items[field.items["0"].text], key)
+      }
+    }
+  }
+  if source.kind != "call" and source.kind != "builtin" { return v.make("unknown") }
+  let signature = source.text + "/" + len(source.items).to_string()
+  if source.kind == "call" and signature in env.items { return v.make("unknown") }
+  if source.text == "inputs" and len(source.items) == 0 and ctx.live {
+    return inputs(mut acc, key, mut ctx)
+  }
+  if source.text == "range" and key.kind == "null" { return rangeFold(mut acc, source, x, env) }
+  v.make("unknown")
+}

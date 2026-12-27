@@ -1,0 +1,686 @@
+module ops
+
+import std.data as data
+import value as v
+import value.{Value}
+import json as json
+import numbers as numbers
+
+// A literal field path has exactly one result and runs no user filters.
+export fn fieldPath(t: Value, mut keys: List[String]) -> Bool {
+  if t.kind == "id" { return true }
+  if t.kind != "index" or t.items["1"].kind != "literal" { return false }
+  let key = t.items["1"].items["0"]
+  if key.kind != "string" or not fieldPath(t.items["0"], mut keys) { return false }
+  data.append(mut keys, key.text)
+  true
+}
+
+// The runtime's implicit copy checks every descendant at each level. Build
+// a deep copy from borrowed children once and move each child into its parent.
+export fn copyTree(x: Value) -> Value {
+  if not x.deep { return x with {} }
+  copyNodes(x)
+}
+
+fn copyNodes(x: Value) -> Value {
+  var result = Value(x.kind, x.text, {}, x.computed, x.deep)
+  for key in data.keys(x.items) {
+    result.items[key] = copyNodes(x.items[key])
+  }
+  return result
+}
+
+fn rank(x: Value) -> Int {
+  if x.kind == "null" { return 0 }
+  if x.kind == "boolean" { return 1 }
+  if x.kind == "number" { return 2 }
+  if x.kind == "string" { return 3 }
+  if x.kind == "array" { return 4 }
+  return 5
+}
+
+fn nan(x: Value) -> Bool {
+  return x.text == "NaN" or x.text == "nan" or x.text == "-NaN" or x.text == "-nan"
+}
+
+fn stringOrder(a: String, b: String) -> Int {
+  if a == b { return 0 }
+  if a < b { return -1 }
+  return 1
+}
+
+// jq orders objects by the complete sorted key list before comparing values.
+fn order(a: Value, b: Value, depth: Nat) -> Int {
+  if depth > 10000 { return -2147483648 }
+  if a.kind != b.kind { return rank(a) - rank(b) }
+  if a.kind == "number" { return numbers.compare(a, b) }
+  if a.kind != "array" and a.kind != "object" { return stringOrder(a.text, b.text) }
+  let size = len(a.items).min(len(b.items))
+  let difference = v.signed(len(a.items)) - v.signed(len(b.items))
+  if a.kind == "object" {
+    let left = data.sort(data.keys(a.items))
+    let right = data.sort(data.keys(b.items))
+    var i = 0
+    while i < size {
+      let result = stringOrder(left[i], right[i])
+      if result != 0 { return result }
+      i += 1
+    }
+    if difference != 0 { return difference }
+    for key in left {
+      let result = order(a.items[key], b.items[key], depth + 1)
+      if result != 0 { return result }
+    }
+    return 0
+  }
+  var i = 0
+  while i < size {
+    let key = i.to_string()
+    let result = order(a.items[key], b.items[key], depth + 1)
+    if result != 0 { return result }
+    i += 1
+  }
+  return difference
+}
+
+export fn compare(a: Value, b: Value) -> Int {
+  order(a, b, 0)
+}
+
+fn contained(x: Value, y: Value, depth: Nat) -> Bool fails Value {
+  if depth > 10000 { return Err(v.make("error", "Containment check too deep")) }
+  if x.kind != y.kind { return false }
+  if x.kind == "string" { return y.text == "" or y.text in x.text }
+  if x.kind == "object" {
+    for key in data.keys(y.items) {
+      if not (key in x.items) { return false }
+      if not (try contained(x.items[key], y.items[key], depth + 1)) { return false }
+    }
+    return true
+  }
+  if x.kind == "array" {
+    let keys = data.keys(x.items)
+    for target in data.keys(y.items) {
+      let item = y.items[target]
+      var found = false
+      for key in keys {
+        if try contained(x.items[key], item, depth + 1) {
+          found = true
+          break
+        }
+      }
+      if not found { return false }
+    }
+    return true
+  }
+  return compare(x, y) == 0
+}
+
+export fn contains(x: Value, y: Value) -> Bool {
+  return containment(x, y).text == "true"
+}
+
+export fn containment(x: Value, y: Value) -> Value {
+  match contained(x, y, 0) {
+    Ok(found) => v.flag(found)
+    Err(error) => error
+  }
+}
+
+// jq uses a 30-byte diagnostic buffer, including the terminating NUL.
+fn describe(x: Value) -> String {
+  let text = json.dump(x, "", false, false)
+  if len(text.bytes()) <= 29 { return x.kind + " (" + text + ")" }
+  let close = match x.kind {
+    "string" => "\""
+    "array" => "]"
+    "object" => "}"
+    _ => ""
+  }
+  var prefix = ""
+  var i = 0
+  while len(prefix.bytes()) + len(text[i].bytes()) + len(close) <= 26 {
+    prefix = prefix + text[i]
+    i += 1
+  }
+  return x.kind + " (" + prefix + "..." + close + ")"
+}
+
+fn mergeInto(mut a: Value, b: Value, recursive: Bool, depth: Nat) -> Bool {
+  if depth > 10000 { return false }
+  for key in data.keys(b.items) {
+    let item = b.items[key]
+    if recursive and item.kind == "object" and key in a.items and a.items[key].kind == "object" {
+      if not mergeInto(mut a.items[key], item, true, depth + 1) { return false }
+    } else {
+      v.put(mut a, key, item)
+    }
+  }
+  return true
+}
+
+fn append(mut dest: Value, src: Value, begin: Nat, end: Nat) {
+  if src.deep { dest.deep = true }
+  var i = begin
+  while i < end {
+    let key = len(dest.items).to_string()
+    dest.items[key] = copyTree(src.items[i.to_string()])
+    i += 1
+  }
+}
+
+fn subtract(a: Value, b: Value) -> Value {
+  var result = v.make("array")
+  let excluded = data.values(b.items)
+  for item in data.values(a.items) {
+    var keep = true
+    for other in excluded {
+      let relation = compare(item, other)
+      if relation == -2147483648 { return v.make("error", "Equality check too deep") }
+      if relation == 0 {
+        keep = false
+        break
+      }
+    }
+    if keep { v.push(mut result, item) }
+  }
+  return result
+}
+
+fn split(text: String, separator: String) -> Value {
+  var result = v.make("array")
+  if text == "" { return result }
+  if separator == "" {
+    var i = 0
+    while i < len(text) {
+      v.push(mut result, v.str(text[i]))
+      i += 1
+    }
+    return result
+  }
+  match text.split(separator) {
+    Ok(parts) => {
+      for part in parts { v.push(mut result, v.str(part)) }
+    }
+    Err(reason) => { return v.make("error", reason.message) }
+  }
+  return result
+}
+
+// jq clamps to the signed 32-bit range and truncates toward zero.
+fn indexNumber(x: Value) -> Int {
+  if x.text == "Infinity" { return 2147483647 }
+  if x.text == "-Infinity" { return -2147483648 }
+  return v.integer(x).max(-2147483648).min(2147483647)
+}
+
+fn multiplyString(text: String, times: Value) -> Value {
+  if nan(times) or numbers.compare(times, v.num(0)) < 0 { return v.make("null") }
+  if text == "" { return v.str("") }
+  let count = v.nat(indexNumber(times))
+  // jq reserves eight bytes below INT_MAX for string metadata.
+  if count > 2147483638 / len(text.bytes()) { return v.make("error", "Repeat string result too long") }
+  match text.repeated(count) {
+    Ok(result) => v.str(result)
+    Err(_) => v.make("error", "Repeat string result too long")
+  }
+}
+
+fn comparison(op: String, a: Value, b: Value) -> Value {
+  let relation = compare(a, b)
+  if relation == -2147483648 {
+    if op == "==" or op == "!=" { return v.make("error", "Equality check too deep") }
+    return v.make("error", "Comparison too deep")
+  }
+  match op {
+    "==" => v.flag(relation == 0)
+    "!=" => v.flag(relation != 0)
+    "<" => v.flag(relation < 0)
+    "<=" => v.flag(relation <= 0)
+    ">" => v.flag(relation > 0)
+    _ => v.flag(relation >= 0)
+  }
+}
+
+export fn binary(op: String, a: Value, b: Value) -> Value {
+  if a.kind == "error" { return a with {} }
+  if b.kind == "error" { return b with {} }
+  if op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" {
+    return comparison(op, a, b)
+  }
+  if a.kind == "number" and b.kind == "number" { return numbers.binary(op, a, b) }
+  if (op == "+" or op == "*") and a.kind == "object" and b.kind == "object" {
+    var result = a with {}
+    if not mergeInto(mut result, b, op == "*", 0) { return v.make("error", "Object merge too deep") }
+    return result
+  }
+  if op == "+" {
+    if a.kind == "null" { return b with {} }
+    if b.kind == "null" { return a with {} }
+    if a.kind == "string" and b.kind == "string" { return v.str(a.text + b.text) }
+    if a.kind == "array" and b.kind == "array" {
+      var result = a with {}
+      append(mut result, b, 0, len(b.items))
+      return result
+    }
+  }
+  if op == "-" and a.kind == "array" and b.kind == "array" { return subtract(a, b) }
+  if op == "*" {
+    if a.kind == "string" and b.kind == "number" { return multiplyString(a.text, b) }
+    if a.kind == "number" and b.kind == "string" { return multiplyString(b.text, a) }
+  }
+  if op == "/" and a.kind == "string" and b.kind == "string" { return split(a.text, b.text) }
+  let action = match op {
+    "+" => "added"
+    "-" => "subtracted"
+    "*" => "multiplied"
+    "/" => "divided"
+    _ => "divided (remainder)"
+  }
+  return v.make("error", describe(a) + " and " + describe(b) + " cannot be " + action)
+}
+
+fn indexError(x: Value, key: Value) -> Value {
+  v.make("error", "Cannot index " + x.kind + " with " + describe(key))
+}
+
+fn position(key: Value, size: Nat) -> Int {
+  let i = indexNumber(key)
+  if i < 0 { return i + v.signed(size) }
+  return i
+}
+
+// Relative slice bounds are resolved before rounding, unlike array indices.
+fn bound(x: Value, size: Nat, upper: Bool) -> Nat {
+  if x.kind == "null" or nan(x) {
+    if upper { return size }
+    return 0
+  }
+  var i = indexNumber(x)
+  let fraction = numbers.compare(x, v.num(i))
+  if i < 0 or (i == 0 and fraction < 0) { i += v.signed(size) }
+  if upper and fraction > 0 { i += 1 }
+  if not upper and fraction < 0 { i -= 1 }
+  return v.nat(i).min(size)
+}
+
+fn sliceKey(lo: Value, hi: Value) -> Value {
+  var key = v.make("object")
+  v.put(mut key, "start", lo)
+  v.put(mut key, "end", hi)
+  return key
+}
+
+export fn validBound(x: Value) -> Bool {
+  return x.kind == "number" or x.kind == "null"
+}
+
+fn validSlice(key: Value) -> Bool {
+  return "start" in key.items and "end" in key.items and validBound(key.items["start"]) and validBound(key.items["end"])
+}
+
+fn badSlice() -> Value {
+  v.make("error", "Array/string slice indices must be integers")
+}
+
+export fn limits(size: Nat, lo: Value, hi: Value) -> (Nat, Nat) {
+  let begin = bound(lo, size, false)
+  return (begin, bound(hi, size, true).max(begin))
+}
+
+export fn cut(x: Value, lo: Value, hi: Value) -> Value {
+  if x.kind == "null" { return v.make("null") }
+  if x.kind != "array" and x.kind != "string" { return indexError(x, sliceKey(lo, hi)) }
+  if not validBound(lo) or not validBound(hi) { return badSlice() }
+  let size = if x.kind == "string" { len(x.text) } else { len(x.items) }
+  let (begin, end) = limits(size, lo, hi)
+  if x.kind == "string" { return v.str(v.slice(x.text, begin, end)) }
+  if begin == 0 and end == size { return copyTree(x) }
+  var result = v.make("array")
+  append(mut result, x, begin, end)
+  return result
+}
+
+fn indices(x: Value, key: Value) -> Value {
+  var result = v.make("array")
+  if len(key.items) == 0 or len(key.items) > len(x.items) { return result }
+  let items = data.values(x.items)
+  let needle = data.values(key.items)
+  var i = 0
+  while i + len(needle) <= len(items) {
+    var j = 0
+    while j < len(needle) {
+      let relation = compare(items[i + j], needle[j])
+      if relation == -2147483648 { return v.make("error", "Equality check too deep") }
+      if relation != 0 { break }
+      j += 1
+    }
+    if j == len(needle) { v.push(mut result, v.num(v.signed(i))) }
+    i += 1
+  }
+  return result
+}
+
+export fn lookup(x: Value, key: Value) -> Value {
+  if x.kind == "error" { return x with {} }
+  if key.kind == "error" { return key with {} }
+  if x.kind == "null" and (key.kind == "string" or key.kind == "number" or key.kind == "object") {
+    return v.make("null")
+  }
+  if x.kind == "object" and key.kind == "string" { return v.get(x, key.text) }
+  if x.kind == "array" and key.kind == "number" {
+    if nan(key) { return v.make("null") }
+    let i = position(key, len(x.items))
+    if i < 0 or v.nat(i) >= len(x.items) { return v.make("null") }
+    return v.at(x, v.nat(i))
+  }
+  if key.kind == "object" and (x.kind == "array" or x.kind == "string") {
+    if not validSlice(key) { return badSlice() }
+    return cut(x, key.items["start"], key.items["end"])
+  }
+  if x.kind == "array" and key.kind == "array" { return indices(x, key) }
+  return indexError(x, key)
+}
+
+export fn getpath(x: Value, path: Value) -> Value {
+  if path.kind != "array" { return v.make("error", "Path must be specified as an array") }
+  if len(path.items) > 10000 { return v.make("error", "Path too deep") }
+  if len(path.items) == 0 { return x with {} }
+  if len(path.items) == 1 { return lookup(x, path.items["0"]) }
+  let steps = data.values(path.items)
+  var current = lookup(x, steps[0])
+  var i = 1
+  while i < len(steps) and current.kind != "error" {
+    current = lookup(current, steps[i])
+    i += 1
+  }
+  return current
+}
+
+fn splice(x: Value, key: Value, replacement: Value) -> Value {
+  if x.kind != "array" and x.kind != "null" and x.kind != "string" { return indexError(x, key) }
+  if not validSlice(key) { return badSlice() }
+  if x.kind == "string" { return v.make("error", "Cannot update string slices") }
+  if replacement.kind != "array" { return v.make("error", "A slice of an array can only be assigned another array") }
+  let (begin, end) = limits(len(x.items), key.items["start"], key.items["end"])
+  var result = v.make("array")
+  append(mut result, x, 0, begin)
+  append(mut result, replacement, 0, len(replacement.items))
+  append(mut result, x, end, len(x.items))
+  return result
+}
+
+fn arraySlot(key: Value, size: Nat) -> (Nat, String) {
+  if nan(key) { return (0, "Cannot set array element at NaN index") }
+  let i = position(key, size)
+  if i < 0 { return (0, "Out of bounds negative array index") }
+  if i > 536870911 { return (0, "Array index too large") }
+  return (v.nat(i), "")
+}
+
+// A null ancestor acquires its container type from the next path component.
+fn prepareSlot(mut x: Value, key: Value) -> Value {
+  if key.kind == "string" and (x.kind == "object" or x.kind == "null") {
+    if x.kind == "null" { x = v.make("object") }
+    return v.str(key.text)
+  }
+  if key.kind == "number" and (x.kind == "array" or x.kind == "null") {
+    let (i, error) = arraySlot(key, len(x.items))
+    if error != "" { return v.make("error", error) }
+    if x.kind == "null" { x = v.make("array") }
+    if len(x.items) < i {
+      let empty = v.make("null")
+      repeat i - len(x.items) { v.push(mut x, empty) }
+    }
+    return v.str(i.to_string())
+  }
+  if key.kind == "array" and x.kind == "array" {
+    return v.make("error", "Cannot update field at array index of array")
+  }
+  return indexError(x, key)
+}
+
+fn writeKey(mut x: Value, key: Value, replacement: Value) -> String {
+  if key.kind == "object" {
+    x = splice(x, key, replacement)
+    if x.kind == "error" { return x.text + "" }
+  } else {
+    let slot = prepareSlot(mut x, key)
+    if slot.kind == "error" { return slot.text + "" }
+    v.put(mut x, slot.text, replacement)
+  }
+  return ""
+}
+
+// The indexed reduction owns this builder. Its text holds the logical size;
+// missing entries represent null. Only read results are ordinary jq values.
+export fn sparseSlice(builder: Value, lo: Value, hi: Value) -> Value {
+  if not validBound(lo) or not validBound(hi) { return badSlice() }
+  let (begin, end) = limits(v.nat(v.integer(builder)), lo, hi)
+  var result = v.make("array")
+  var i = begin
+  while i < end {
+    result.items[(i - begin).to_string()] = v.at(builder, i)
+    i += 1
+  }
+  return result
+}
+
+export fn sparseLookup(builder: Value, key: Value) -> Value {
+  if key.kind == "number" {
+    if nan(key) { return v.make("null") }
+    let i = position(key, v.nat(v.integer(builder)))
+    if i < 0 { return v.make("null") }
+    return v.at(builder, v.nat(i))
+  }
+  if key.kind == "object" and validSlice(key) {
+    return sparseSlice(builder, key.items["start"], key.items["end"])
+  }
+  if key.kind == "array" {
+    return lookup(sparseSlice(builder, v.make("null"), v.make("null")), key)
+  }
+  return lookup(v.make("array"), key)
+}
+
+export fn sparseWrite(mut builder: Value, key: Value, item: Value) -> String {
+  if key.kind == "number" {
+    let size = v.nat(v.integer(builder))
+    let (i, error) = arraySlot(key, size)
+    if error != "" { return error }
+    v.put(mut builder, i.to_string(), item)
+    if i >= size { builder.text = (i + 1).to_string() }
+    return ""
+  }
+  // An object-valued index can splice an array. Preserve normal splice and
+  // error semantics without replaying any part of the source generator.
+  var array = v.make("array")
+  if key.kind == "object" and validSlice(key) and item.kind == "array" {
+    array = sparseSlice(builder, v.make("null"), v.make("null"))
+  }
+  let issue = writeKey(mut array, key, item)
+  if issue != "" { return issue }
+  builder = array with { kind: "sparse", text: len(array.items).to_string() }
+  return ""
+}
+
+fn writeSlice(mut x: Value, steps: List[Value], depth: Nat, replacement: Value) -> String {
+  let key = steps[depth]
+  var part = lookup(x, key)
+  if part.kind == "error" { return part.text + "" }
+  let error = write(mut part, steps, depth + 1, replacement)
+  if error != "" { return error }
+  x = splice(x, key, part)
+  if x.kind == "error" { return x.text + "" }
+  return ""
+}
+
+fn write(mut x: Value, steps: List[Value], depth: Nat, replacement: Value) -> String {
+  if depth + 1 == len(steps) { return writeKey(mut x, steps[depth], replacement) }
+  if steps[depth].kind == "object" { return writeSlice(mut x, steps, depth, replacement) }
+  let slot = prepareSlot(mut x, steps[depth])
+  if slot.kind == "error" { return slot.text + "" }
+  if not (slot.text in x.items) { v.put(mut x, slot.text, v.make("null")) }
+  return write(mut x.items[slot.text], steps, depth + 1, replacement)
+}
+
+// A nested deletion still reads the first key, even when the root is null.
+fn deleteFromNull(path: Value) -> Value {
+  if len(path.items) <= 1 { return v.make("null") }
+  return lookup(v.make("null"), path.items["0"])
+}
+
+export fn setpath(x: Value, path: Value, replacement: Value) -> Value {
+  if path.kind != "array" { return v.make("error", "Path must be specified as an array") }
+  if len(path.items) > 10000 { return v.make("error", "Path too deep") }
+  if x.kind == "error" { return x with {} }
+  if replacement.kind == "missing" {
+    if x.kind == "null" { return deleteFromNull(path) }
+    if len(path.items) == 0 { return v.make("null") }
+    if len(path.items) == 1 { return deleteKeys(x, path) }
+    var paths = v.make("array")
+    v.push(mut paths, path)
+    return delpaths(x, paths)
+  }
+  if len(path.items) == 0 or replacement.kind == "error" { return replacement with {} }
+  if len(path.items) == 1 and path.items["0"].kind == "object" {
+    return splice(x, path.items["0"], replacement)
+  }
+  var result = x with {}
+  let error = if len(path.items) == 1 {
+    writeKey(mut result, path.items["0"], replacement)
+  } else {
+    write(mut result, data.values(path.items), 0, replacement)
+  }
+  if error != "" { return v.make("error", error) }
+  return result
+}
+
+// Sort references to paths rather than copying each path at every merge.
+fn sortPaths(paths: Value, mut ids: List[String], mut scratch: List[String], begin: Nat, end: Nat) {
+  if end <= begin + 1 { return }
+  let middle = (begin + end) / 2
+  sortPaths(paths, mut ids, mut scratch, begin, middle)
+  sortPaths(paths, mut ids, mut scratch, middle, end)
+  if compare(paths.items[ids[middle - 1]], paths.items[ids[middle]]) <= 0 { return }
+  var left = begin
+  var right = middle
+  var i = begin
+  while i < end {
+    if right == end or (left < middle and compare(paths.items[ids[left]], paths.items[ids[right]]) <= 0) {
+      scratch[i] = ids[left] + ""
+      left += 1
+    } else {
+      scratch[i] = ids[right] + ""
+      right += 1
+    }
+    i += 1
+  }
+  i = begin
+  while i < end {
+    ids[i] = scratch[i] + ""
+    i += 1
+  }
+}
+
+fn deleteElements(x: Value, keys: Value) -> Value {
+  let size = len(x.items)
+  var keep = data.range(0, v.signed(size))
+  for key in data.values(keys.items) {
+    if key.kind == "number" {
+      if nan(key) { continue }
+      var i = indexNumber(key)
+      if i < 0 or (i == 0 and numbers.compare(key, v.num(0)) < 0) { i += v.signed(size) }
+      if i >= 0 and v.nat(i) < size { keep[v.nat(i)] = -1 }
+    } else if key.kind == "object" {
+      if not validSlice(key) { return badSlice() }
+      let (begin, end) = limits(size, key.items["start"], key.items["end"])
+      var i = begin
+      while i < end {
+        keep[i] = -1
+        i += 1
+      }
+    } else {
+      return v.make("error", "Cannot delete " + key.kind + " element of array")
+    }
+  }
+  var result = v.make("array")
+  for i in keep {
+    if i >= 0 { v.push(mut result, x.items[i.to_string()]) }
+  }
+  return result
+}
+
+fn deleteKeys(x: Value, keys: Value) -> Value {
+  if x.kind == "null" { return v.make("null") }
+  if x.kind == "array" { return deleteElements(x, keys) }
+  if x.kind != "object" { return v.make("error", "Cannot delete fields from " + x.kind) }
+  var deleted: Map[String, Bool] = {}
+  for key in data.values(keys.items) {
+    if key.kind != "string" { return v.make("error", "Cannot delete " + key.kind + " field of object") }
+    data.put(mut deleted, key.text, true)
+  }
+  var result = v.make("object")
+  for name in data.keys(x.items) {
+    if not (name in deleted) { v.put(mut result, name, x.items[name]) }
+  }
+  return result
+}
+
+// Finish nested edits before removing siblings, so all indices refer to the
+// same array and deleting a parent suppresses any more specific deletions.
+fn deleteGroup(x: Value, paths: Value, ids: List[String], begin: Nat, end: Nat, depth: Nat) -> Value {
+  var result = v.make("null")
+  var changed = false
+  var keys = v.make("array")
+  let column = depth.to_string()
+  var i = begin
+  while i < end {
+    let path = paths.items[ids[i]]
+    let key = path.items[column]
+    var next = i + 1
+    while next < end and compare(key, paths.items[ids[next]].items[column]) == 0 { next += 1 }
+    if len(path.items) == depth + 1 {
+      if x.kind != "null" { v.push(mut keys, key) }
+    } else {
+      let child = if changed { lookup(result, key) } else { lookup(x, key) }
+      if child.kind == "error" { return child }
+      if child.kind != "null" {
+        let updated = deleteGroup(child, paths, ids, i, next, depth + 1)
+        if updated.kind == "error" { return updated }
+        if not changed {
+          result = x with {}
+          changed = true
+        }
+        let error = writeKey(mut result, key, updated)
+        if error != "" { return v.make("error", error) }
+      }
+    }
+    i = next
+  }
+  if not changed {
+    if len(keys.items) == 0 { return x with {} }
+    return deleteKeys(x, keys)
+  }
+  if len(keys.items) == 0 { return result }
+  return deleteKeys(result, keys)
+}
+
+export fn delpaths(x: Value, paths: Value) -> Value {
+  if paths.kind != "array" { return v.make("error", "Paths must be specified as an array") }
+  let size = len(paths.items)
+  if size == 0 { return x with {} }
+  var ids = data.keys(paths.items)
+  if size > 1 {
+    var scratch = data.keys(paths.items)
+    sortPaths(paths, mut ids, mut scratch, 0, size)
+  }
+  for id in ids {
+    let path = paths.items[id]
+    if path.kind != "array" { return v.make("error", "Path must be specified as array, not " + path.kind) }
+    if len(path.items) > 10000 { return v.make("error", "Path too deep") }
+  }
+  if x.kind == "null" and size == 1 { return deleteFromNull(paths.items["0"]) }
+  if len(paths.items[ids[0]].items) == 0 { return v.make("null") }
+  return deleteGroup(x, paths, ids, 0, size, 0)
+}

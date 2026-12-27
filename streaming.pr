@@ -1,0 +1,131 @@
+module streaming
+
+import std.data as data
+import value as v
+import value.{Value}
+import json as json
+
+// Only the current path and one pending leaf are needed, even for large arrays.
+export class Stream {
+  var keys: Map[Nat, Value] = {}
+  var depth: Nat = 0
+  var last: String = ""
+  var pending: Value = v.make("none")
+  var closing: Value = v.make("none")
+}
+
+export fn path(s: Stream) -> Value {
+  var result = v.make("array")
+  var i = 0
+  while i < s.depth {
+    v.push(mut result, s.keys[i])
+    i += 1
+  }
+  result
+}
+
+fn event(s: Stream, item: Value) -> Value {
+  var result = v.make("array")
+  v.push(mut result, path(s))
+  if item.kind != "none" { v.push(mut result, item) }
+  result
+}
+
+fn open(mut s: Stream, c: String) -> Value {
+  if s.last == "value" { return v.make("error", "Expected a separator between values") }
+  if s.depth > 0 and s.keys[s.depth - 1].kind == "null" {
+    if s.last == "comma" {
+      return v.make("error", "Expected string key after ',' in object, not '" + c + "'")
+    }
+    return v.make("error", "Expected string key after '{', not '" + c + "'")
+  }
+  let key = if c == "[" { v.num(0) } else { v.make("null") }
+  data.put(mut s.keys, s.depth, key)
+  s.depth += 1
+  s.last = "open"
+  v.make("none")
+}
+
+fn colon(mut s: Stream) -> Value {
+  if s.depth == 0 or s.keys[s.depth - 1].kind == "number" {
+    return v.make("error", "':' not as part of an object")
+  }
+  if s.pending.kind == "none" { return v.make("error", "Expected string key before ':'") }
+  if s.pending.kind != "string" { return v.make("error", "Object keys must be strings") }
+  data.put(mut s.keys, s.depth - 1, s.pending)
+  s.pending = v.make("none")
+  s.last = "colon"
+  v.make("none")
+}
+
+fn comma(mut s: Stream) -> Value {
+  if s.last != "value" { return v.make("error", "Expected value before ','") }
+  if s.depth == 0 { return v.make("error", "',' not as part of an object or array") }
+  let key = s.keys[s.depth - 1]
+  if key.kind == "null" { return v.make("error", "Objects must consist of key:value pairs") }
+  var out = v.make("none")
+  if s.pending.kind != "none" { out = event(s, s.pending) }
+  let next = if key.kind == "number" { v.num(v.integer(key) + 1) } else { v.make("null") }
+  data.put(mut s.keys, s.depth - 1, next)
+  s.pending = v.make("none")
+  s.last = "comma"
+  out
+}
+
+fn close(mut s: Stream, c: String) -> Value {
+  if s.depth == 0 { return v.make("error", "Unmatched '" + c + "' at the top-level") }
+  if s.last == "comma" {
+    if c == "]" { return v.make("error", "Expected another array element") }
+    return v.make("error", "Expected another key:value pair")
+  }
+  let key = s.keys[s.depth - 1]
+  if c == "]" and key.kind != "number" { return v.make("error", "Unmatched ']' in the middle of an object") }
+  if c == "}" and key.kind == "number" { return v.make("error", "Unmatched '}' in the middle of an array") }
+  if s.last == "colon" { return v.make("error", "Missing value in key:value pair") }
+  if key.kind == "null" and s.last != "open" { return v.make("error", "Objects must consist of key:value pairs") }
+  var out = v.make("none")
+  if s.last == "open" {
+    s.depth -= 1
+    let empty = if c == "]" { v.make("array") } else { v.make("object") }
+    out = event(s, empty)
+  } else {
+    out = event(s, s.pending)
+    if s.pending.kind != "none" { s.closing = event(s, v.make("none")) }
+    s.depth -= 1
+  }
+  s.pending = v.make("none")
+  s.last = if s.depth == 0 { "" } else { "value" }
+  out
+}
+
+fn scalar(text: String, mut pos: Nat) -> Value {
+  if text[pos] == "\"" { return json.parse(text, mut pos) }
+  let begin = pos
+  while pos < len(text) and not (text[pos] in " \t\n\r\"[]{}:,") { pos += 1 }
+  var token = v.slice(text, begin, pos)
+  if pos < len(text) { token += " " }
+  var index = 0
+  let item = json.parse(token, mut index)
+  if item.kind == "error" and pos < len(text) { pos += 1 }
+  item
+}
+
+export fn advance(mut s: Stream, text: String, mut pos: Nat) -> Value {
+  while pos < len(text) {
+    let c = text[pos]
+    pos += 1
+    if c in " \t\r\n" { continue }
+    if c == "[" or c == "{" { return open(mut s, c) }
+    if c == "]" or c == "}" { return close(mut s, c) }
+    if c == ":" { return colon(mut s) }
+    if c == "," { return comma(mut s) }
+    pos -= 1
+    let item = scalar(text, mut pos)
+    if item.kind == "error" { return item }
+    if s.depth == 0 { return event(s, item) }
+    if s.last == "value" { return v.make("error", "Expected a separator between values") }
+    s.last = "value"
+    s.pending = item
+  }
+  v.make("none")
+}

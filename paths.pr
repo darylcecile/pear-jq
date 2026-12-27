@@ -1,0 +1,435 @@
+module paths
+
+import std.data as data
+import std.files.{Files}
+import session.{Session}
+import value as v
+import value.{Value}
+import json
+import ops
+
+type Eval = fn(Value, Value, Value, mut Session) -> Value uses Files
+
+// A selector can produce the same value at several different paths. Keep the
+// two together until the last filter has run, including through pipes.
+class Point {
+  construct(item: Value, path: Value) {}
+}
+
+class Points {
+  construct(items: Map[String, Point], limit: Nat) {}
+}
+
+fn emit(mut found: Points, point: Point) fails Value {
+  let key = len(found.items).to_string()
+  data.put(mut found.items, key, point)
+  if len(found.items) == found.limit { return Err(v.make("limit")) }
+}
+
+fn child(point: Point, key: Value, item: Value) -> Point {
+  var path = point.path with {}
+  v.push(mut path, key)
+  Point(item, path)
+}
+
+fn single(item: Value) -> Value {
+  var stream = v.make("stream")
+  v.push(mut stream, item)
+  stream
+}
+
+fn unary(name: String, body: Value) -> Value {
+  var tree = v.make("builtin", name)
+  v.push(mut tree, body)
+  tree
+}
+
+fn outputs(tree: Value, x: Value, env: Value, mut ctx: Session, eval: Eval) -> Value fails Value {
+  let result = eval(tree, x, env, mut ctx)
+  if result.kind != "stream" { return Err(result) }
+  result
+}
+
+fn brief(item: Value) -> String {
+  let text = json.dump(item, "", false, false)
+  if len(text.bytes()) <= 29 { return text }
+  let close = match item.kind {
+    "string" => "\""
+    "array" => "]"
+    "object" => "}"
+    _ => ""
+  }
+  var prefix = ""
+  var i = 0
+  while len(prefix.bytes()) + len(text[i].bytes()) + len(close) <= 26 {
+    prefix = prefix + text[i]
+    i += 1
+  }
+  prefix + "..." + close
+}
+
+fn iterationError(x: Value) -> Value {
+  v.make("error", "Cannot iterate over " + x.kind + " (" + brief(x) + ")")
+}
+
+fn each(point: Point, optional: Bool, recursive: Bool, mut found: Points) fails Value {
+  if point.path.kind == "invalid" {
+    return Err(v.make("error", "Invalid path expression near attempt to iterate through " + brief(point.item)))
+  }
+  if recursive { try emit(mut found, point) }
+  if point.item.kind != "array" and point.item.kind != "object" {
+    if optional { return }
+    return Err(iterationError(point.item))
+  }
+  for key in data.keys(point.item.items) {
+    let part = if point.item.kind == "array" { v.make("number", key) } else { v.str(key) }
+    let next = child(point, part, point.item.items[key])
+    if recursive {
+      try each(next, true, true, mut found)
+    } else {
+      try emit(mut found, next)
+    }
+  }
+}
+
+fn index(point: Point, key: Value, optional: Bool, mut found: Points) fails Value {
+  if point.path.kind == "invalid" {
+    return Err(v.make("error", "Invalid path expression near attempt to access element " + brief(key) + " of " + brief(point.item)))
+  }
+  let item = ops.lookup(point.item, key)
+  if item.kind == "error" {
+    if optional { return }
+    return Err(item)
+  }
+  try emit(mut found, child(point, key, item))
+}
+
+fn bounds(tree: Value, x: Value, env: Value, mut ctx: Session, eval: Eval) -> Value fails Value {
+  if tree.kind == "null" { return single(v.make("null")) }
+  try outputs(tree, x, env, mut ctx, eval)
+}
+
+fn keys(tree: Value, x: Value, env: Value, mut ctx: Session, eval: Eval) -> Value fails Value {
+  if tree.kind == "each" { return single(v.make("each")) }
+  let first = try bounds(v.at(tree, 1), x, env, mut ctx, eval)
+  if tree.kind == "index" { return first }
+  var result = v.make("stream")
+  for lo in data.values(first.items) {
+    let last = try bounds(v.at(tree, 2), x, env, mut ctx, eval)
+    for hi in data.values(last.items) {
+      var key = v.make("object")
+      v.put(mut key, "start", lo)
+      v.put(mut key, "end", hi)
+      v.push(mut result, key)
+    }
+  }
+  result
+}
+
+fn access(tree: Value, optional: Bool, point: Point, env: Value, mut ctx: Session, eval: Eval, mut found: Points) fails Value {
+  // jq evaluates the key generator before the base in a[b], unlike a | .[b].
+  let parts = try keys(tree, point.item, env, mut ctx, eval)
+  let base = v.at(tree, 0)
+  for part in data.values(parts.items) {
+    if base.kind == "id" {
+      if tree.kind == "each" { try each(point, optional, false, mut found) }
+      else { try index(point, part, optional, mut found) }
+      continue
+    }
+    var parents = Points({}, 0)
+    try walk(base, point, env, mut ctx, eval, mut parents)
+    for parent in data.values(parents.items) {
+      if tree.kind == "each" {
+        try each(parent, optional, false, mut found)
+      } else {
+        try index(parent, part, optional, mut found)
+      }
+    }
+  }
+}
+
+fn follow(point: Point, paths: Value, mut found: Points) fails Value {
+  for path in data.values(paths.items) {
+    let item = ops.getpath(point.item, path)
+    if item.kind == "error" { return Err(item) }
+    var full = point.path with {}
+    for key in data.values(path.items) { v.push(mut full, key) }
+    try emit(mut found, Point(item, full))
+  }
+}
+
+fn condition(tree: Value, point: Point, env: Value, mut ctx: Session, eval: Eval, mut found: Points) fails Value {
+  let tests = try outputs(v.at(tree, 0), point.item, env, mut ctx, eval)
+  for test in data.values(tests.items) {
+    if tree.kind == "call" {
+      if v.truth(test) { try emit(mut found, point) }
+    } else {
+      let branch = if v.truth(test) { v.at(tree, 1) } else { v.at(tree, 2) }
+      try walk(branch, point, env, mut ctx, eval, mut found)
+    }
+  }
+}
+
+fn fallback(tree: Value, point: Point, env: Value, mut ctx: Session, eval: Eval, mut found: Points) fails Value {
+  let results = try outputs(tree, point.item, env, mut ctx, eval)
+  let selector = tree.kind == "call" and tree.text in ["arrays", "objects", "iterables", "booleans", "numbers", "normals", "finites", "strings", "nulls", "values", "scalars", "debug", "stderr"]
+  for item in data.values(results.items) {
+    let preserves = tree.kind == "var" or item.kind in ["boolean", "null"] or
+      (tree.kind == "call" and tree.text in ["tostring", "tonumber", "toboolean", "abs"])
+    if selector or (preserves and ops.compare(item, point.item) == 0) {
+      try emit(mut found, point)
+    } else {
+      // The next index or iterator supplies a more specific diagnostic. A
+      // subsequent empty filter can also discard the result entirely.
+      try emit(mut found, Point(item, v.make("invalid")))
+    }
+  }
+}
+
+fn userCall(tree: Value, reference: Value, point: Point, env: Value, mut ctx: Session, eval: Eval, mut found: Points) fails Value {
+  if reference.kind == "filter" {
+    try walk(reference.items["0"], point, reference.items["1"], mut ctx, eval, mut found)
+    return
+  }
+  let closure = env.items["#"].items[reference.text]
+  if len(tree.items) == 0 {
+    var local = v.at(closure, 2)
+    v.put(mut local, "#", env.items["#"])
+    try walk(closure.items["1"], point, local, mut ctx, eval, mut found)
+    return
+  }
+  // Run path(body) in the function's lexical scope. Use a separate definition
+  // so recursive calls and filter arguments still see the original function.
+  var wrapped = closure with {}
+  v.put(mut wrapped, "1", unary("path", closure.items["1"]))
+  var caller = env with {}
+  let id = len(caller.items["#"].items).to_string()
+  v.push(mut caller.items["#"], wrapped)
+  let name = "#path" + id
+  v.put(mut caller, name + "/" + len(tree.items).to_string(), v.make("function", id))
+  let paths = try outputs(tree with { text: name }, point.item, caller, mut ctx, eval)
+  try follow(point, paths, mut found)
+}
+
+fn recurse(tree: Value, point: Point, env: Value, mut ctx: Session, eval: Eval, mut found: Points) fails Value {
+  try emit(mut found, point)
+  var children = Points({}, 0)
+  try walk(tree.items["0"], point, env, mut ctx, eval, mut children)
+  for next in data.values(children.items) {
+    if "1" in tree.items {
+      let tests = try outputs(tree.items["1"], next.item, env, mut ctx, eval)
+      for test in data.values(tests.items) {
+        if v.truth(test) { try recurse(tree, next, env, mut ctx, eval, mut found) }
+      }
+    } else {
+      try recurse(tree, next, env, mut ctx, eval, mut found)
+    }
+  }
+}
+
+fn window(tree: Value, point: Point, env: Value, mut ctx: Session, eval: Eval, mut found: Points) fails Value {
+  let name = tree.text
+  let counts = if name == "first" { single(v.num(1)) } else { try outputs(tree.items["0"], point.item, env, mut ctx, eval) }
+  let body = v.at(tree, len(tree.items) - 1)
+  for count in data.values(counts.items) {
+    if v.integer(count) < 0 {
+      if name == "nth" { return Err(v.make("error", "nth doesn't support negative indices")) }
+      return Err(v.make("error", name + " doesn't support negative count"))
+    }
+    let n = v.nat(v.integer(count))
+    if name == "limit" and n == 0 { continue }
+    let begin = if name == "skip" or name == "nth" { n } else { 0 }
+    var end = n
+    if name == "nth" { end += 1 }
+    if name == "skip" { end = 0 }
+    var matches = Points({}, end)
+    match walk(body, point, env, mut ctx, eval, mut matches) {
+      Ok(_) => {}
+      Err(e) => { if e.kind != "limit" { return Err(e) } }
+    }
+    var i = begin
+    while i < len(matches.items) {
+      try emit(mut found, matches.items[i.to_string()])
+      i += 1
+    }
+  }
+}
+
+fn call(tree: Value, point: Point, env: Value, mut ctx: Session, eval: Eval, mut found: Points) fails Value {
+  let name = tree.text
+  let count = len(tree.items)
+  let signature = name + "/" + count.to_string()
+  if signature in env.items {
+    try userCall(tree, env.items[signature], point, env, mut ctx, eval, mut found)
+  } else if name == "select" and count == 1 {
+    try condition(tree, point, env, mut ctx, eval, mut found)
+  } else if name == "getpath" and count == 1 {
+    let paths = try outputs(v.at(tree, 0), point.item, env, mut ctx, eval)
+    try follow(point, paths, mut found)
+  } else if (name == "first" or name == "last") and count == 0 {
+    let key = if name == "first" { v.num(0) } else { v.num(-1) }
+    try index(point, key, false, mut found)
+  } else if name == "nth" and count == 1 {
+    let indices = try outputs(v.at(tree, 0), point.item, env, mut ctx, eval)
+    for key in data.values(indices.items) { try index(point, key, false, mut found) }
+  } else if name == "recurse" and count == 0 {
+    try each(point, true, true, mut found)
+  } else if name == "recurse" {
+    try recurse(tree, point, env, mut ctx, eval, mut found)
+  } else if (name == "first" and count == 1) or (name in ["limit", "skip", "nth"] and count == 2) {
+    try window(tree, point, env, mut ctx, eval, mut found)
+  } else {
+    try fallback(tree, point, env, mut ctx, eval, mut found)
+  }
+}
+
+fn attempt(tree: Value, point: Point, env: Value, mut ctx: Session, eval: Eval, mut found: Points) fails Value {
+  let body = v.at(tree, 0)
+  if tree.kind == "optional" and body.kind in ["each", "index", "slice"] {
+    try access(body, true, point, env, mut ctx, eval, mut found)
+    return
+  }
+  match walk(body, point, env, mut ctx, eval, mut found) {
+    Ok(_) => {}
+    Err(e) => {
+      if e.kind != "error" { return Err(e) }
+      let handler = v.at(tree, 1)
+      if handler.kind != "null" {
+        let error = if "0" in e.items { v.at(e, 0) } else { v.str(e.text) }
+        let caught = Point(error, v.make("invalid"))
+        try walk(handler, caught, env, mut ctx, eval, mut found)
+      }
+    }
+  }
+}
+
+fn walk(tree: Value, point: Point, env: Value, mut ctx: Session, eval: Eval, mut found: Points) fails Value {
+  let kind = tree.kind
+  if kind == "id" {
+    try emit(mut found, point)
+  } else if kind in ["each", "index", "slice"] {
+    try access(tree, false, point, env, mut ctx, eval, mut found)
+  } else if kind == "comma" {
+    try walk(v.at(tree, 0), point, env, mut ctx, eval, mut found)
+    try walk(v.at(tree, 1), point, env, mut ctx, eval, mut found)
+  } else if kind == "pipe" {
+    var left = Points({}, 0)
+    try walk(v.at(tree, 0), point, env, mut ctx, eval, mut left)
+    let right = v.at(tree, 1)
+    for item in data.values(left.items) { try walk(right, item, env, mut ctx, eval, mut found) }
+  } else if kind == "binary" and tree.text == "//" {
+    var left = Points({}, 0)
+    try walk(v.at(tree, 0), point, env, mut ctx, eval, mut left)
+    let before = len(found.items)
+    for item in data.values(left.items) {
+      if v.truth(item.item) { try emit(mut found, item) }
+    }
+    if len(found.items) == before { try walk(v.at(tree, 1), point, env, mut ctx, eval, mut found) }
+  } else if kind == "if" {
+    try condition(tree, point, env, mut ctx, eval, mut found)
+  } else if kind == "optional" or kind == "try" {
+    try attempt(tree, point, env, mut ctx, eval, mut found)
+  } else if kind == "recurse" {
+    try each(point, true, true, mut found)
+  } else if kind == "call" {
+    try call(tree, point, env, mut ctx, eval, mut found)
+  } else if kind == "bind" or kind == "def" {
+    // Let the evaluator install bindings and closures in its usual scope.
+    var nested = tree with {}
+    v.put(mut nested, "2", unary("path", v.at(tree, 2)))
+    let paths = try outputs(nested, point.item, env, mut ctx, eval)
+    try follow(point, paths, mut found)
+  } else {
+    try fallback(tree, point, env, mut ctx, eval, mut found)
+  }
+}
+
+export fn collect(tree: Value, x: Value, env: Value, mut ctx: Session, eval: Eval, limit: Nat = 0) -> Value uses Files fails Value {
+  var found = Points({}, limit)
+  match walk(tree, Point(x, v.make("array")), env, mut ctx, eval, mut found) {
+    Ok(_) => {}
+    Err(issue) => { if issue.kind != "limit" { return Err(issue) } }
+  }
+  var paths = v.make("stream")
+  for point in data.values(found.items) {
+    if point.path.kind == "invalid" {
+      return Err(v.make("error", "Invalid path expression with result " + brief(point.item)))
+    }
+    v.push(mut paths, point.path)
+  }
+  paths
+}
+
+fn replacement(op: String, old: Value, rhs: Value, env: Value, mut ctx: Session, eval: Eval) -> Value fails Value {
+  if op == "=" { return rhs with {} }
+  if op == "|=" {
+    let values = try outputs(rhs, old, env, mut ctx, eval)
+    if len(values.items) == 0 { return v.make("missing") }
+    return v.at(values, 0)
+  }
+  if op == "//=" {
+    if v.truth(old) { return old with {} }
+    return rhs with {}
+  }
+  let result = ops.binary(op[0], old, rhs)
+  if result.kind == "error" { return Err(result) }
+  result
+}
+
+// Direct .[] updates visit disjoint keys once. Build a new container to avoid
+// copying the full array or object for every setpath call.
+fn updateEach(op: String, rhs: Value, x: Value, env: Value, mut ctx: Session, eval: Eval) -> Value fails Value {
+  if x.kind != "array" and x.kind != "object" { return Err(iterationError(x)) }
+  var result = v.make(x.kind)
+  for key in data.keys(x.items) {
+    let item = try replacement(op, x.items[key], rhs, env, mut ctx, eval)
+    if item.kind == "missing" { continue }
+    if x.kind == "array" { v.push(mut result, item) } else { v.put(mut result, key, item) }
+  }
+  result
+}
+
+// The evaluator supplies one RHS result at a time, except for |= whose
+// filter runs on the old value at each selected path.
+export fn update(lhs: Value, op: String, rhs: Value, x: Value, env: Value, mut ctx: Session, eval: Eval) -> Value uses Files fails Value {
+  let value = if op == "|=" { unary("first", rhs) } else { rhs with {} }
+  if lhs.kind == "each" and v.at(lhs, 0).kind == "id" {
+    return try updateEach(op, value, x, env, mut ctx, eval)
+  }
+  let paths = try collect(lhs, x, env, mut ctx, eval)
+  var current = x with {}
+  var deletions = v.make("array")
+  // Resolve paths against x, but read the latest value for repeated paths.
+  // Defer deletion so that removing an array element cannot shift later indices.
+  for path in data.values(paths.items) {
+    let old = if op == "=" { v.make("null") } else { ops.getpath(current, path) }
+    if old.kind == "error" { return Err(old) }
+    let item = try replacement(op, old, value, env, mut ctx, eval)
+    if item.kind == "missing" {
+      v.push(mut deletions, path)
+    } else {
+      current = ops.setpath(current, path, item)
+      if current.kind == "error" { return Err(current) }
+    }
+  }
+  if len(deletions.items) != 0 { current = ops.delpaths(current, deletions) }
+  if current.kind == "error" { return Err(current) }
+  current
+}
+
+fn run(tree: Value, x: Value, env: Value, mut ctx: Session, eval: Eval) -> Value fails Value {
+  let lhs = tree.items["0"]
+  if tree.text == "map_values" { return single(try updateEach("|=", unary("first", lhs), x, env, mut ctx, eval)) }
+  let paths = try collect(lhs, x, env, mut ctx, eval)
+  if tree.text == "path" { return paths }
+  let result = ops.delpaths(x, paths with { kind: "array" })
+  if result.kind == "error" { return Err(result) }
+  return single(result)
+}
+
+export fn apply(tree: Value, x: Value, env: Value, mut ctx: Session, eval: Eval) -> Value uses Files {
+  match run(tree, x, env, mut ctx, eval) {
+    Ok(result) => result
+    Err(problem) => problem
+  }
+}

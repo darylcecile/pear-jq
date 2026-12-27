@@ -1,0 +1,201 @@
+module output
+
+import std.builder as builder
+import std.cli as cli
+import std.data as data
+import value as v
+import value.{Value}
+import options.{Options}
+import json as json
+
+export class Outcome {
+  var code: Nat = 0
+  var last: Nat = 4
+  var stop: Bool = false
+  var open_failed: Bool = false
+  var buffer: builder.Builder = builder.create()
+  var pending: Nat = 0
+}
+
+fn writeError(text: String) -> Bool {
+  if text == "" { return true }
+  match cli.write_stderr(text.bytes()) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+fn write(mut result: Outcome, bytes: Bytes) -> Bool {
+  match cli.write_stdout(bytes) {
+    Ok(_) => true
+    Err(e) => {
+      result.code = 2
+      result.stop = true
+      writeError("jq: error: writing output failed: " + e.message + "\n")
+      return false
+    }
+  }
+}
+
+export fn flush(mut result: Outcome) -> Bool {
+  if result.pending == 0 { return true }
+  let bytes = builder.drain_bytes(mut result.buffer)
+  result.pending = 0
+  write(mut result, bytes)
+}
+
+export fn diagnostic(mut result: Outcome, text: String) -> Bool {
+  if not flush(mut result) { return false }
+  if writeError(text) { return true }
+  result.code = 2
+  result.stop = true
+  false
+}
+
+export fn finish(code: Nat, diagnostics: String = "") -> Nat {
+  if not writeError(diagnostics) { return 2 }
+  code % 256
+}
+
+export fn info(text: String) -> Nat {
+  match cli.write_stdout(text.bytes()) {
+    Ok(_) => 0
+    Err(e) => finish(2, "jq: error: writing output failed: " + e.message + "\n")
+  }
+}
+
+fn colorSlot(x: Value) -> Nat {
+  if x.kind == "null" { return 0 }
+  if x.kind == "boolean" {
+    if x.text == "false" { return 1 }
+    return 2
+  }
+  if x.kind == "number" { return 3 }
+  if x.kind == "string" { return 4 }
+  if x.kind == "array" { return 5 }
+  6
+}
+
+// The standard JSON renderer reserves an empty indentation for compact output.
+// Color and --indent 0 need separate control over punctuation and whitespace.
+fn decorated(x: Value, o: Options, prefix: String, pretty: Bool) -> String {
+  let paint = if o.color { o.colors[colorSlot(x)] } else { "" }
+  let reset = if o.color { "\u{1b}[0m" } else { "" }
+  if o.color and x.kind == "number" and x.text == "NaN" {
+    return paint + o.colors[0] + "null" + reset + reset
+  }
+  if len(x.items) == 0 { return paint + json.dump(x, "", o.sorted, o.ascii) + reset }
+  let object = x.kind == "object"
+  let left = if object { "{" } else { "[" }
+  let right = if object { "}" } else { "]" }
+  let space = if pretty { " " } else { "" }
+  let key_color = if o.color { o.colors[7] } else { "" }
+  let next = if pretty { prefix + o.indent } else { "" }
+  var keys = data.keys(x.items)
+  if object and o.sorted { keys = data.sort(keys) }
+  var text = paint + left + reset
+  var first = true
+  var block = ""
+  for key in keys {
+    if not first { block += paint + "," + reset }
+    first = false
+    if pretty { block += "\n" + next }
+    if object { block += key_color + json.quote(key, o.ascii) + reset + paint + ":" + reset + space }
+    block += decorated(x.items[key], o, next, pretty)
+    if len(block) >= 4096 { text += block; block = "" }
+  }
+  if pretty { block += "\n" + prefix }
+  text + block + paint + right + reset
+}
+
+export fn debug(x: Value, o: Options) -> String {
+  if not o.color { return "[\"DEBUG:\"," + json.dump(x, "", o.sorted, o.ascii) + "]\n" }
+  var message = v.make("array")
+  v.push(mut message, v.str("DEBUG:"))
+  v.push(mut message, x)
+  decorated(message, o, "", false) + "\n"
+}
+
+fn render(x: Value, o: Options) -> String {
+  let rs = if o.seq { "\u{1e}" } else { "" }
+  if o.color or o.zero_indent { return rs + decorated(x, o, "", o.indent != "" or o.zero_indent) }
+  rs + json.dump(x, o.indent, o.sorted, o.ascii)
+}
+
+fn position(ctx: Value) -> String {
+  let file = v.get(ctx, "filename")
+  if file.kind != "string" { return "<unknown>" }
+  file.text + ":" + v.get(ctx, "line").text
+}
+
+fn exception(mut result: Outcome, ctx: Value, message: String, structured: Bool) {
+  let detail = if structured { " (not a string)" } else { "" }
+  result.code = 5
+  diagnostic(mut result, "jq: error (at " + position(ctx) + ")" + detail + ": " + message + "\n")
+  return
+}
+
+fn halt(mut result: Outcome, status: Value, o: Options) {
+  let code = v.integer(status) % 256
+  result.code = v.nat(code)
+  if code < 0 and o.exit_status { result.code = v.nat(-code) }
+  result.stop = true
+  if "0" in status.items {
+    diagnostic(mut result, status.items["0"].text)
+    return
+  }
+}
+
+export fn emitText(mut result: Outcome, text: String, truth: Bool, o: Options) -> Bool {
+  if result.stop { return false }
+  // len counts Unicode scalars. At most four bytes per scalar bounds the
+  // builder at 64 KiB without allocating a byte string for each record.
+  let limit = 16384
+  let size = len(text) + len(o.ending)
+  if size >= limit {
+    if not flush(mut result) or not write(mut result, text.bytes()) { return false }
+    if o.ending != "" and not write(mut result, o.ending.bytes()) { return false }
+  } else if o.unbuffered {
+    if not write(mut result, (text + o.ending).bytes()) { return false }
+  } else {
+    if result.pending + size > limit and not flush(mut result) { return false }
+    builder.append(mut result.buffer, text)
+    builder.append(mut result.buffer, o.ending)
+    result.pending += size
+    if result.pending == limit and not flush(mut result) { return false }
+  }
+  result.last = if truth { 0 } else { 1 }
+  true
+}
+
+export fn emit(mut result: Outcome, x: Value, ctx: Value, o: Options) -> Bool {
+  if o.raw_output and x.kind == "string" {
+    if o.ascii { return emitText(mut result, json.quote(x.text, true), true, o) }
+    if o.ending == "\0" and x.text.contains("\0") {
+      exception(mut result, ctx, "Cannot dump a string containing NUL with --raw-output0 option", false)
+      return false
+    }
+    return emitText(mut result, x.text, true, o)
+  }
+  emitText(mut result, render(x, o), v.truth(x), o)
+}
+
+fn emit_all(mut result: Outcome, items: Value, ctx: Value, o: Options) -> Bool {
+  for key in data.keys(items.items) {
+    if not emit(mut result, items.items[key], ctx, o) { return false }
+  }
+  true
+}
+
+export fn process(mut result: Outcome, items: Value, ctx: Value, o: Options) {
+  if result.stop or result.code != 0 { return }
+  if items.kind == "stream" and len(items.items) == 0 { return }
+  if items.kind == "stream" { emit_all(mut result, items, ctx, o); return }
+  if "outputs" in items.items and not emit_all(mut result, items.items["outputs"], ctx, o) { return }
+  if items.kind == "halt" { halt(mut result, items, o); return }
+  if items.kind == "error" {
+    let structured = "0" in items.items and items.items["0"].kind != "string"
+    exception(mut result, ctx, items.text, structured)
+    return
+  }
+}

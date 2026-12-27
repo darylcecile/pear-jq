@@ -1,0 +1,258 @@
+module formats
+
+import std.data as data
+import value as v
+import value.{Value}
+import json as j
+
+export fn describe(x: Value) -> String {
+  var text = j.dump(x, "", false, false)
+  if len(text.bytes()) > 29 {
+    let close = match x.kind {
+      "string" => "\""
+      "array" => "]"
+      "object" => "}"
+      _ => ""
+    }
+    var i = 0
+    var size = 0
+    while i < len(text) {
+      size += len(text[i].bytes())
+      if size + len(close) > 26 { break }
+      i += 1
+    }
+    text = v.slice(text, 0, i) + "..." + close
+  }
+  return x.kind + " (" + text + ")"
+}
+
+export fn stringify(x: Value) -> String {
+  if x.kind == "string" { return x.text + "" }
+  return j.dump(x, "", false, false)
+}
+
+fn escape(s: String, fmt: String) -> String {
+  var result = ""
+  var i = 0
+  while i < len(s) {
+    let c = s[i]
+    i += 1
+    if c == "\0" { result += "\\0" }
+    else if fmt == "csv" and c == "\"" { result += "\"\"" }
+    else if fmt == "sh" and c == "'" { result += "'\\''" }
+    else if fmt == "html" {
+      let escaped = match c {
+        "&" => "&amp;"
+        "<" => "&lt;"
+        ">" => "&gt;"
+        "'" => "&apos;"
+        "\"" => "&quot;"
+        _ => c
+      }
+      result += escaped
+    } else if fmt == "tsv" {
+      let escaped = match c {
+        "\t" => "\\t"
+        "\n" => "\\n"
+        "\r" => "\\r"
+        "\\" => "\\\\"
+        _ => c
+      }
+      result += escaped
+    } else { result = result + c }
+  }
+  return result
+}
+
+fn row(fmt: String, x: Value) -> Value {
+  if x.kind != "array" {
+    if fmt != "sh" { return v.make("error", describe(x) + " cannot be " + fmt + "-formatted, only array") }
+    var single = v.make("array")
+    v.push(mut single, x)
+    return row(fmt, single)
+  }
+  let sep = match fmt {
+    "csv" => ","
+    "tsv" => "\t"
+    _ => " "
+  }
+  let quote = match fmt {
+    "csv" => "\""
+    "tsv" => ""
+    _ => "'"
+  }
+  var result = ""
+  var first = true
+  for item in data.values(x.items) {
+    if not first { result += sep }
+    first = false
+    if item.kind == "string" {
+      result += quote + escape(item.text, fmt) + quote
+    } else if item.kind == "array" or item.kind == "object" {
+      let msg = if fmt == "sh" { " can not be escaped for shell" } else { " is not valid in a csv row" }
+      return v.make("error", describe(item) + msg)
+    } else {
+      let text = stringify(item)
+      if fmt == "sh" or text != "null" { result += text }
+    }
+  }
+  return v.str(result)
+}
+
+fn encode_uri(s: String) -> String {
+  let hex = "0123456789ABCDEF"
+  let bytes = s.bytes()
+  var result = ""
+  var i = 0
+  while i < len(bytes) {
+    let b = bytes[i]
+    if 48 <= b <= 57 or 65 <= b <= 90 or 97 <= b <= 122 or b == 45 or b == 46 or b == 95 or b == 126 {
+      result += j.character(b)
+    } else {
+      result += "%" + hex[b / 16] + hex[b % 16]
+    }
+    i += 1
+  }
+  return result
+}
+
+fn encode_base64(s: String) -> String {
+  let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  let bytes = s.bytes()
+  var result = ""
+  var i = 0
+  while i < len(bytes) {
+    let a = bytes[i]
+    let b = if i + 1 < len(bytes) { bytes[i + 1] } else { 0 }
+    let c = if i + 2 < len(bytes) { bytes[i + 2] } else { 0 }
+    result += alphabet[a / 4] + alphabet[a % 4 * 16 + b / 16]
+    if i + 1 < len(bytes) { result += alphabet[b % 16 * 4 + c / 64] } else { result += "=" }
+    if i + 2 < len(bytes) { result += alphabet[c % 64] } else { result += "=" }
+    i += 3
+  }
+  return result
+}
+
+// Pear Bytes are immutable. Assemble UTF-8 scalars as the decoded bytes arrive.
+class Decoder {
+  var pending: Nat = 0
+  var point: Nat = 0
+  var minimum: Nat = 0
+  var text: String = ""
+  var valid: Bool = true
+}
+
+fn invalid(mut d: Decoder) {
+  d.valid = false
+  d.pending = 0
+  d.text += "�"
+}
+
+fn feed(mut d: Decoder, b: Nat) {
+  if d.pending > 0 {
+    if 128 <= b < 192 {
+      d.point = d.point * 64 + b % 64
+      d.pending -= 1
+      if d.pending == 0 {
+        if d.point < d.minimum or 55296 <= d.point <= 57343 or d.point > 1114111 {
+          invalid(mut d)
+        } else { d.text += j.character(d.point) }
+      }
+      return
+    }
+    invalid(mut d)
+  }
+  if b < 128 { d.text += j.character(b) }
+  else if 194 <= b <= 223 {
+    d.pending = 1
+    d.point = b % 32
+    d.minimum = 128
+  } else if 224 <= b <= 239 {
+    d.pending = 2
+    d.point = b % 16
+    d.minimum = 2048
+  } else if 240 <= b <= 244 {
+    d.pending = 3
+    d.point = b % 8
+    d.minimum = 65536
+  } else { invalid(mut d) }
+}
+
+fn hex_digit(b: Nat) -> Nat {
+  if 48 <= b <= 57 { return b - 48 }
+  if 65 <= b <= 70 { return b - 55 }
+  if 97 <= b <= 102 { return b - 87 }
+  return 16
+}
+
+fn decode_uri(s: String) -> Value {
+  let bytes = s.bytes()
+  var d = Decoder()
+  var i = 0
+  while i < len(bytes) {
+    if bytes[i] == 37 {
+      if i + 2 >= len(bytes) { break }
+      let a = hex_digit(bytes[i + 1])
+      let b = hex_digit(bytes[i + 2])
+      if a == 16 or b == 16 { break }
+      feed(mut d, a * 16 + b)
+      i += 3
+    } else {
+      feed(mut d, bytes[i])
+      i += 1
+    }
+  }
+  if i < len(bytes) or not d.valid or d.pending != 0 {
+    return v.make("error", describe(v.str(s)) + " is not a valid uri encoding")
+  }
+  return v.str(d.text)
+}
+
+fn base64_digit(b: Nat) -> Nat {
+  if 65 <= b <= 90 { return b - 65 }
+  if 97 <= b <= 122 { return b - 71 }
+  if 48 <= b <= 57 { return b + 4 }
+  if b == 43 { return 62 }
+  if b == 47 { return 63 }
+  return 64
+}
+
+fn decode_base64(s: String) -> Value {
+  let bytes = s.bytes()
+  var d = Decoder()
+  var i = 0
+  var carry = 0
+  while i < len(bytes) and bytes[i] != 61 {
+    let digit = base64_digit(bytes[i])
+    if digit == 64 { return v.make("error", describe(v.str(s)) + " is not valid base64 data") }
+    if i % 4 == 0 { carry = digit * 4 }
+    else if i % 4 == 1 {
+      feed(mut d, carry + digit / 16)
+      carry = digit % 16 * 16
+    } else if i % 4 == 2 {
+      feed(mut d, carry + digit / 4)
+      carry = digit % 4 * 64
+    } else { feed(mut d, carry + digit) }
+    i += 1
+  }
+  if i % 4 == 1 { return v.make("error", describe(v.str(s)) + " trailing base64 byte found") }
+  if d.pending != 0 { invalid(mut d) }
+  return v.str(d.text)
+}
+
+export fn format(fmt: Value, x: Value) -> Value {
+  if fmt.kind != "string" { return v.make("error", describe(fmt) + " is not a valid format") }
+  match fmt.text {
+    "json" => v.str(j.dump(x, "", false, false))
+    "text" => v.str(stringify(x))
+    "csv" => row("csv", x)
+    "tsv" => row("tsv", x)
+    "sh" => row("sh", x)
+    "html" => v.str(escape(stringify(x), "html"))
+    "uri" => v.str(encode_uri(stringify(x)))
+    "urid" => decode_uri(stringify(x))
+    "base64" => v.str(encode_base64(stringify(x)))
+    "base64d" => decode_base64(stringify(x))
+    _ => v.make("error", fmt.text + " is not a valid format")
+  }
+}

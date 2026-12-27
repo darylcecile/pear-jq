@@ -1,0 +1,25 @@
+{
+  "checks": {
+    "jq-smoke": {
+      "command": "python3 .groundwork/scripts/cli.py",
+      "kind": "workflow",
+      "expect": "Completed samples match jq 1.8.2 stdout and status. Both CLIs emit the expected live stdout and stderr before EOF and return the expected JSONL rows on every timed run.",
+      "paths": [".groundwork/scripts/cli.py"],
+      "covers": ["jq-cli-samples"],
+      "artifacts": ["cli.json", "jsonl.json"],
+      "result": "result.json",
+      "metrics": {
+        "pear-median": {"unit": "ms"},
+        "jq-median": {"unit": "ms"}
+      }
+    }
+  },
+  "behaviours": {
+    "jq-cli-samples": {
+      "description": "Sample CLI queries, streams, bindings, environment, Unicode, colors, updates, generators, diagnostics and JSONL filtering",
+      "entry": "Compile main.pr at -O 3 and pass filters as arguments and data on stdin.",
+      "paths": ["*.pr"],
+      "guide": ".groundwork/guides/jq.md"
+    }
+  }
+}

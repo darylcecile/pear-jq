@@ -1,0 +1,167 @@
+module source
+
+import std.cli as cli
+import std.data as data
+import std.files.{Files, FileError}
+import std.stream as stream
+import value as v
+import value.{Value}
+import json as json
+
+class Decoder {
+  var need: Nat = 0
+  var code: Nat = 0
+  var minimum: Nat = 0
+}
+
+// A short read can split a scalar. Keep the incomplete prefix for the next read.
+fn decode(bytes: Bytes, mut d: Decoder) -> String {
+  if d.need == 0 {
+    match data.text(bytes) {
+      Ok(text) => { return text }
+      Err(_) => {}
+    }
+  }
+  var text = ""
+  var chunk = ""
+  var i = 0
+  while i < len(bytes) {
+    let b = bytes[i]
+    i += 1
+    if d.need > 0 and not (128 <= b <= 191) {
+      d.need = 0
+      chunk += "\u{fffd}"
+    }
+    if d.need > 0 {
+      d.code = d.code * 64 + b % 64
+      d.need -= 1
+      if d.need == 0 {
+        if d.code < d.minimum { chunk += "\u{fffd}" }
+        else { chunk += json.character(d.code) }
+      }
+    } else if b < 128 { chunk += json.character(b) }
+    else if b < 194 or b > 244 { chunk += "\u{fffd}" }
+    else if b < 224 { d.need = 1; d.code = b % 32; d.minimum = 128 }
+    else if b < 240 { d.need = 2; d.code = b % 16; d.minimum = 2048 }
+    else { d.need = 3; d.code = b % 8; d.minimum = 65536 }
+    if len(chunk) >= 128 { text += chunk; chunk = "" }
+  }
+  text + chunk
+}
+
+export class Source {
+  var file_index: Nat = 0
+  var filename: String = ""
+  var line: Nat = 0
+  var stdin: Bool = false
+  // Empty between files. The single active reader closes when dropped.
+  var file: List[stream.Reader] = []
+  var lines: List[String] = []
+  var index: Nat = 0
+  var decoder: Decoder = Decoder()
+  var error: String = ""
+  var open_failed: Bool = false
+}
+
+fn split(mut source: Source, text: String) {
+  source.index = 0
+  match text.split("\n") {
+    Ok(parts) => { source.lines = parts }
+    Err(e) => { source.error = "jq: error: " + e.message }
+  }
+}
+
+fn openFile(mut source: Source, path: String) uses Files fails FileError {
+  source.file = [try stream.reader(path)]
+}
+
+fn openNext(mut source: Source, files: Value) -> Bool uses Files {
+  while source.file_index < len(files.items) {
+    let path = v.at(files, source.file_index).text
+    source.file_index += 1
+    source.line = 0
+    if path == "-" {
+      source.filename = "<stdin>"
+      source.stdin = true
+      return true
+    }
+    source.filename = path
+    match openFile(mut source, path) {
+      Ok(_) => { return true }
+      Err(e) => {
+        source.open_failed = true
+        // The next input may block, so report the failure before opening it.
+        let message = "jq: error: Could not open file " + path + ": " + e.message + "\n"
+        match cli.write_stderr(message.bytes()) {
+          Ok(_) => {}
+          Err(write) => {
+            source.error = "jq: error: writing stderr failed: " + write.message
+            return false
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+fn readBytes(mut source: Source) -> Bytes fails FileError {
+  if not source.stdin { return try stream.read(mut source.file[0]) }
+  match cli.read_stdin() {
+    Ok(bytes) => bytes
+    Err(e) => { return Err(FileError(e.message)) }
+  }
+}
+
+fn fill(mut source: Source, files: Value) -> Bool uses Files {
+  while source.stdin or len(source.file) > 0 or openNext(mut source, files) {
+    let bytes = match readBytes(mut source) {
+      Ok(data) => data
+      Err(e) => {
+        source.error = "jq: error: " + e.message
+        return false
+      }
+    }
+    if len(bytes) > 0 {
+      let text = decode(bytes, mut source.decoder)
+      split(mut source, text)
+      return true
+    }
+    source.stdin = false
+    source.file = []
+    if source.decoder.need > 0 {
+      source.decoder.need = 0
+      split(mut source, "\u{fffd}")
+      return true
+    }
+  }
+  false
+}
+
+// jq counts consumed newlines. An unterminated last line retains the old count.
+export fn read(mut source: Source, files: Value, stream: Bool = false) -> String uses Files {
+  var text = ""
+  while source.error == "" {
+    if source.index == len(source.lines) and not fill(mut source, files) { break }
+    if source.index >= len(source.lines) { break }
+    text = text + source.lines[source.index]
+    source.index += 1
+    if source.index < len(source.lines) {
+      source.line += 1
+      return text + "\n"
+    }
+    // Leave an incomplete literal for the next read. A quote can span a
+    // delimiter; the JSON reader rejoins unfinished strings in that case.
+    if stream and len(text) > 0 {
+      var cut = len(text)
+      while cut > 0 and not (text[cut - 1] in " \r\t[]{}:,") { cut -= 1 }
+      if cut == len(text) { return text }
+      if cut > 0 {
+        source.index -= 1
+        source.lines[source.index] = v.slice(text, cut, len(text))
+        return v.slice(text, 0, cut)
+      }
+    }
+  }
+  return text
+}

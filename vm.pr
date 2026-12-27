@@ -1,0 +1,549 @@
+module vm
+
+import std.builder as builder
+import std.data as data
+import std.json as j
+import std.regex as rx
+import json as json
+import value as v
+import value.{Value}
+import ops as ops
+import options.{Options}
+import output as output
+import output.{Outcome}
+import packed as packed
+import patterns as patterns
+
+let LITERAL = 1
+let PATH = 2
+let INDEX = 3
+let OBJECT = 4
+let ARRAY = 5
+let NOT = 6
+let NEGATE = 7
+let SELECT = 8
+let TEST = 9
+let ADD = 10
+let SUB = 11
+let EQ = 12
+let NE = 13
+let LT = 14
+let LE = 15
+let GT = 16
+let GE = 17
+let REGEX_TEST = 18
+let CAPTURE = 19
+
+// Register zero borrows the input. Each instruction defines the next register.
+// Projection fields can read a path directly, without an intermediate register.
+class Field {
+  construct(key: String, source: Nat) {}
+  var path: List[String] = []
+  var prefix: String = ""
+}
+
+class Instruction {
+  construct(op: Nat, a: Nat = 0, b: Nat = 0) {}
+  var path: List[String] = []
+  var fields: List[Field] = []
+  var literal: j.Value = j.null()
+}
+
+export class Program {
+  var enabled: Bool = false
+  var projection: Bool = false
+  var guards: List[Instruction] = []
+  var code: List[Instruction] = []
+  var result: Nat = 0
+  var each: Bool = false
+  var rules: List[rx.Regex] = []
+  var names: List[String] = []
+}
+
+fn opcode(op: String) -> Nat {
+  match op {
+    "==" => EQ
+    "!=" => NE
+    "<" => LT
+    "<=" => LE
+    ">" => GT
+    ">=" => GE
+    "+" => ADD
+    "-" => SUB
+    _ => 0
+  }
+}
+
+fn literal(x: Value) -> j.Value fails j.JsonError {
+  if x.kind == "null" { return j.null() }
+  if x.kind == "boolean" { return j.from_bool(x.text == "true") }
+  if x.kind == "string" { return j.from_string(x.text) }
+  if x.kind == "number" {
+    match x.text.to_int() {
+      Ok(n) if n.to_string() == x.text => { return j.from_int(n) }
+      _ => {}
+    }
+  }
+  Err(j.JsonError("unsupported literal"))
+}
+
+fn emit(mut p: Program, i: Instruction) -> Nat {
+  // Leading tests only read register zero and never define a value.
+  if len(p.code) == 0 and (i.op == TEST or i.op == SELECT) {
+    data.append(mut p.guards, i)
+    return 0
+  }
+  data.append(mut p.code, i)
+  len(p.code)
+}
+
+fn members(mut p: Program, mut i: Instruction, t: Value, base: Nat, key: String) fails j.JsonError {
+  if i.op == ARRAY and t.kind == "comma" {
+    try members(mut p, mut i, t.items["0"], base, "")
+    try members(mut p, mut i, t.items["1"], base, "")
+    return
+  }
+  var field = Field(key, base)
+  if not ops.fieldPath(t, mut field.path) { field.source = try lower(mut p, t, base, false) }
+  data.append(mut i.fields, field)
+}
+
+fn select(mut p: Program, test: Value, base: Nat) -> Nat fails j.JsonError {
+  // Fuse a path, literal comparison and branch. Rejected rows need no projection.
+  if test.kind == "binary" and test.items["1"].kind == "literal" {
+    let op = opcode(test.text)
+    var i = Instruction(TEST, base, op)
+    if op >= EQ and ops.fieldPath(test.items["0"], mut i.path) {
+      i.literal = try literal(test.items["1"].items["0"])
+      emit(mut p, i)
+      return base
+    }
+  }
+  let condition = try lower(mut p, test, base, false)
+  emit(mut p, Instruction(SELECT, condition))
+  base
+}
+
+fn regexCall(mut p: Program, t: Value, base: Nat) -> Nat fails j.JsonError {
+  let arg = t.items["0"]
+  if len(p.rules) != 0 or arg.kind != "literal" or arg.items["0"].kind != "string" {
+    return Err(j.JsonError("expected one literal pattern"))
+  }
+  p.rules = match patterns.prepare(arg.items["0"].text, mut p.names) {
+    Ok(rules) => rules
+    Err(e) => { return Err(j.JsonError(e.message)) }
+  }
+  if t.text == "test" { return emit(mut p, Instruction(REGEX_TEST, base)) }
+  // A capture is always an object. Select removes the null used for a miss
+  // before a later pipeline stage can see it.
+  let reg = emit(mut p, Instruction(CAPTURE, base))
+  emit(mut p, Instruction(SELECT, reg))
+  reg
+}
+
+// Only the outer pipeline can discard an input. Operands and members must
+// produce exactly one value, so no generator continuation is needed here.
+fn lower(mut p: Program, t: Value, base: Nat, pipeline: Bool) -> Nat fails j.JsonError {
+  if t.kind == "id" { return base }
+  if t.kind == "pipe" {
+    let source = try lower(mut p, t.items["0"], base, pipeline)
+    return try lower(mut p, t.items["1"], source, pipeline)
+  }
+  if t.kind == "literal" {
+    var i = Instruction(LITERAL)
+    i.literal = try literal(t.items["0"])
+    return emit(mut p, i)
+  }
+  if t.kind == "index" and t.items["1"].kind == "literal" {
+    var i = Instruction(PATH, base)
+    if ops.fieldPath(t, mut i.path) { return emit(mut p, i) }
+    let source = try lower(mut p, t.items["0"], base, false)
+    let key = t.items["1"].items["0"]
+    if key.kind == "string" {
+      i.a = source
+      data.append(mut i.path, key.text)
+      return emit(mut p, i)
+    }
+    let index = try literal(key)
+    let n = try index.as_int()
+    if n >= 0 { return emit(mut p, Instruction(INDEX, source, v.nat(n))) }
+  }
+  if t.kind == "call" {
+    if len(t.items) == 1 and (t.text == "test" or (pipeline and t.text == "capture")) {
+      return try regexCall(mut p, t, base)
+    }
+    if pipeline and t.text == "select" and len(t.items) == 1 {
+      return try select(mut p, t.items["0"], base)
+    }
+    if t.text == "not" and len(t.items) == 0 { return emit(mut p, Instruction(NOT, base)) }
+  }
+  if t.kind == "neg" {
+    let arg = try lower(mut p, t.items["0"], base, false)
+    return emit(mut p, Instruction(NEGATE, arg))
+  }
+  if t.kind == "binary" {
+    let op = opcode(t.text)
+    if op != 0 {
+      let b = try lower(mut p, t.items["1"], base, false)
+      let a = try lower(mut p, t.items["0"], base, false)
+      return emit(mut p, Instruction(op, a, b))
+    }
+  }
+  if t.kind == "object" {
+    var i = Instruction(OBJECT)
+    for k in data.keys(t.items) {
+      let pair = t.items[k]
+      let key = pair.items["0"]
+      if key.kind != "literal" or key.items["0"].kind != "string" {
+        return Err(j.JsonError("dynamic key"))
+      }
+      try members(mut p, mut i, pair.items["1"], base, key.items["0"].text)
+    }
+    return emit(mut p, i)
+  }
+  if t.kind == "array" {
+    var i = Instruction(ARRAY)
+    if len(t.items) != 0 { try members(mut p, mut i, t.items["0"], base, "") }
+    return emit(mut p, i)
+  }
+  Err(j.JsonError("unsupported filter"))
+}
+
+fn compact(o: Options) -> Bool {
+  o.indent == "" and not o.zero_indent and not o.color and not o.ascii and not o.sorted
+}
+
+// Only leading path comparisons and one projection can run without registers.
+fn planProjection(mut p: Program, o: Options) -> Bool {
+  if p.each or len(p.code) != 1 { return false }
+  for guard in p.guards {
+    if guard.op != TEST or len(guard.path) == 0 { return false }
+  }
+  if p.code[0].op == PATH { return true }
+  if p.code[0].op != OBJECT or not compact(o) or len(p.code[0].fields) == 0 { return false }
+  var seen: Map[String, Bool] = {}
+  var i = 0
+  while i < len(p.code[0].fields) {
+    let key = p.code[0].fields[i].key + ""
+    if len(p.code[0].fields[i].path) == 0 or key in seen { return false }
+    seen[key] = true
+    let separator = if i == 0 { "{" } else { "," }
+    p.code[0].fields[i].prefix = separator + json.quote(key, false) + ":"
+    i += 1
+  }
+  true
+}
+
+export fn compile(tree: Value, o: Options) -> Program {
+  var p = Program()
+  // --raw-output0 errors need the reader's exact position. Leave them to the
+  // evaluator, particularly when an earlier element may already have printed.
+  if o.null_input or o.raw_input or o.slurp or o.seq or o.stream or o.ending == "\0" { return p }
+  p.each = tree.kind == "each"
+  let compiled = if p.each { lower(mut p, tree.items["0"], 0, true) } else { lower(mut p, tree, 0, true) }
+  match compiled {
+    Ok(reg) => { p.result = reg; p.enabled = true }
+    Err(_) => { return Program() }
+  }
+  p.projection = planProjection(mut p, o)
+  p
+}
+
+fn field(x: j.Value, key: String) -> j.Value fails j.JsonError {
+  match x.field(key) {
+    Ok(item) => item
+    Err(e) => {
+      let kind = x.kind()
+      if kind == "map" or kind == "null" { return j.null() }
+      return Err(e)
+    }
+  }
+}
+
+fn follow(x: j.Value, keys: List[String]) -> j.Value fails j.JsonError {
+  var value = try field(x, keys[0])
+  var i = 1
+  while i < len(keys) {
+    value = try field(value, keys[i])
+    i += 1
+  }
+  value
+}
+
+fn truth(x: j.Value) -> Bool {
+  let kind = x.kind()
+  if kind != "bool" { return kind != "null" }
+  match x.as_bool() { Ok(b) => b; Err(_) => false }
+}
+
+fn rank(kind: String) -> Nat {
+  match kind {
+    "null" => 0
+    "bool" => 1
+    "int" => 2
+    "string" => 3
+    "list" => 4
+    _ => 5
+  }
+}
+
+fn compare(op: Nat, a: j.Value, b: j.Value) -> Bool fails j.JsonError {
+  let same = a == b
+  if op == EQ { return same }
+  if op == NE { return not same }
+  if same { return op == LE or op == GE }
+  let kind = a.kind()
+  let other = b.kind()
+  var less = false
+  if kind != other { less = rank(kind) < rank(other) }
+  else if kind == "int" { less = (try a.as_int()) < (try b.as_int()) }
+  else if kind == "string" { less = (try a.as_string()) < (try b.as_string()) }
+  else if kind == "bool" { less = try b.as_bool() }
+  else { return Err(j.JsonError("container order")) }
+  less == (op == LT or op == LE)
+}
+
+fn binary(op: Nat, a: j.Value, b: j.Value) -> j.Value fails j.JsonError {
+  if op >= EQ { return j.from_bool(try compare(op, a, b)) }
+  if op == ADD and a.kind() == "string" {
+    return j.from_string((try a.as_string()) + (try b.as_string()))
+  }
+  // Arithmetic uses binary64 in jq. Constrain both operands before adding.
+  let limit: Int = 9007199254740991
+  let x = try a.as_int()
+  let y = try b.as_int()
+  if -limit <= x <= limit and -limit <= y <= limit {
+    let total = if op == ADD { x + y } else { x - y }
+    if -limit <= total <= limit { return j.from_int(total) }
+  }
+  Err(j.JsonError("inexact arithmetic"))
+}
+
+fn put(op: Nat, f: Field, x: j.Value, mut fields: Map[String, j.Value], mut items: List[j.Value]) fails j.JsonError {
+  if op == OBJECT {
+    if len(f.path) == 0 { data.put(mut fields, f.key, x) }
+    else { fields[f.key] = try follow(x, f.path) }
+  } else {
+    if len(f.path) == 0 { data.append(mut items, x) }
+    else { data.append(mut items, try follow(x, f.path)) }
+  }
+}
+
+fn constructValue(i: Instruction, doc: j.Value, regs: List[j.Value]) -> j.Value fails j.JsonError {
+  var fields: Map[String, j.Value] = {}
+  var items: List[j.Value] = []
+  for f in i.fields {
+    // Binding a conditional expression to a local would copy the whole input.
+    if f.source == 0 { try put(i.op, f, doc, mut fields, mut items) }
+    else { try put(i.op, f, regs[f.source], mut fields, mut items) }
+  }
+  if i.op == OBJECT { return j.from_map(fields) }
+  j.from_list(items)
+}
+
+fn capture(p: Program, text: String) -> j.Value fails j.JsonError {
+  let groups = match rx.captures(p.rules[0], text) {
+    Ok(items) => items
+    Err(e) => { return Err(j.JsonError(e.message)) }
+  }
+  if len(groups) == 0 { return j.null() }
+  if len(groups) != len(p.names) + 1 { return Err(j.JsonError("capture count mismatch")) }
+  var fields: Map[String, j.Value] = {}
+  var n = 1
+  for name in p.names {
+    if name != "" {
+      if groups[n].matched { fields[name] = j.from_string(groups[n].text) }
+      else { fields[name] = j.null() }
+    }
+    n += 1
+  }
+  j.from_map(fields)
+}
+
+fn evaluate(p: Program, i: Instruction, x: j.Value, doc: j.Value, regs: List[j.Value]) -> j.Value fails j.JsonError {
+  if i.op == PATH { return try follow(x, i.path) }
+  if i.op == OBJECT or i.op == ARRAY { return try constructValue(i, doc, regs) }
+  if i.op == REGEX_TEST { return j.from_bool(rx.is_match(p.rules[0], try x.as_string())) }
+  if i.op == CAPTURE { return try capture(p, try x.as_string()) }
+  if i.op == INDEX {
+    match x.item(i.b) {
+      Ok(item) => { return item }
+      Err(e) => {
+        let kind = x.kind()
+        if kind == "list" or kind == "null" { return j.null() }
+        return Err(e)
+      }
+    }
+  }
+  if i.op == NOT { return j.from_bool(not truth(x)) }
+  if i.op == NEGATE {
+    let n = try x.as_int()
+    if n == 0 or n == -9223372036854775808 { return Err(j.JsonError("signed zero or overflow")) }
+    return j.from_int(-n)
+  }
+  if i.b == 0 { return try binary(i.op, x, doc) }
+  try binary(i.op, x, regs[i.b])
+}
+
+fn write(x: j.Value, mut result: Outcome, o: Options) -> Bool {
+  if o.raw_output and not o.ascii {
+    match x.as_string() {
+      Ok(text) => { return output.emitText(mut result, text, true, o) }
+      Err(_) => {}
+    }
+  }
+  if compact(o) {
+    match j.stringify(x) {
+      Ok(text) => {
+        // std.json uses long escapes for backspace and form feed, and leaves
+        // DEL unescaped. A literal backslash can also precede the same digits.
+        if not ("\\u0008" in text or "\\u000c" in text or "\u{7f}" in text) {
+          let isTrue = text != "false" and text != "null"
+          return output.emitText(mut result, text, isTrue, o)
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  output.emit(mut result, packed.expand(x), v.make("null"), o)
+}
+
+// No operation after the first write can deopt. A write failure is already
+// recorded in Outcome and must never cause the evaluator to replay the row.
+fn finish(x: j.Value, each: Bool, mut result: Outcome, o: Options) -> Bool fails j.JsonError {
+  if each {
+    let items = try x.as_list()
+    for item in items {
+      if not write(item, mut result, o) { break }
+    }
+  } else {
+    write(x, mut result, o)
+    return true
+  }
+  true
+}
+
+fn locate(doc: j.Document, root: j.Cursor, keys: List[String]) -> j.Cursor fails j.JsonError {
+  var cursor = try j.field_at(doc, root, keys[0])
+  var i = 1
+  while i < len(keys) {
+    cursor = try j.field_at(doc, cursor, keys[i])
+    i += 1
+  }
+  cursor
+}
+
+// select_field and emit_at return validated tokens. Only copy scalar tokens
+// that already have jq's spelling. Leave other numbers to the normal reader.
+fn simpleScalar(token: String, raw: Bool, ascii: Bool) -> Bool {
+  let first = token[0]
+  if first == "\"" { return not raw and not ascii and not ("\\" in token or "\u{7f}" in token) }
+  if first in "tfn" { return true }
+  if first == "{" or first == "[" or token == "-0" { return false }
+  match token.to_int() { Ok(_) => true; Err(_) => false }
+}
+
+fn decodeToken(token: String, rules: List[rx.Regex]) -> j.Value fails j.JsonError {
+  if not packed.eligible(token, rules) { return Err(j.JsonError("needs jq number parsing")) }
+  try j.parse(token)
+}
+
+fn writeToken(token: String, rules: List[rx.Regex], mut result: Outcome, o: Options) -> Bool fails j.JsonError {
+  if not o.color and simpleScalar(token, o.raw_output, o.ascii) {
+    output.emitText(mut result, token, token != "false" and token != "null", o)
+    return true
+  }
+  try finish(try decodeToken(token, rules), false, mut result, o)
+}
+
+// Build the entire object before emitting anything: a missing field or a
+// value that needs reformatting must leave the row for the ordinary VM.
+fn projectObject(doc: j.Document, root: j.Cursor, fields: List[Field]) -> String fails j.JsonError {
+  var text = builder.create()
+  for f in fields {
+    let token = try j.emit_at(doc, try locate(doc, root, f.path))
+    if not simpleScalar(token, false, false) { return Err(j.JsonError("needs formatting")) }
+    builder.append(mut text, f.prefix)
+    builder.append(mut text, token)
+  }
+  builder.append(mut text, "}")
+  match builder.to_text(text) {
+    Ok(s) => s
+    Err(e) => { return Err(j.JsonError(e.message)) }
+  }
+}
+
+export fn project(p: Program, text: String, rules: List[rx.Regex], mut result: Outcome, o: Options) -> Bool fails j.JsonError {
+  let keys = p.code[0].path
+  // Match jq's last value for each key. Both selectors still validate skipped values.
+  if len(keys) == 1 and len(p.guards) == 0 {
+    return try writeToken(try j.select_field(text, keys[0], duplicates: "last"), rules, mut result, o)
+  }
+  let doc = try j.document_with(text, duplicates: "last")
+  let root = j.root(doc)
+  for guard in p.guards {
+    let cursor = try locate(doc, root, guard.path)
+    let value = if guard.literal.kind() == "int" {
+      j.from_int(try j.int_at(doc, cursor))
+    } else {
+      try decodeToken(try j.emit_at(doc, cursor), rules)
+    }
+    if not (try compare(guard.b, value, guard.literal)) { return true }
+  }
+  if p.code[0].op == OBJECT {
+    let object = try projectObject(doc, root, p.code[0].fields)
+    output.emitText(mut result, object, true, o)
+    return true
+  }
+  let cursor = try locate(doc, root, keys)
+  if o.raw_output and not o.ascii {
+    match j.string_at(doc, cursor) {
+      Ok(s) => { output.emitText(mut result, s, true, o); return true }
+      Err(_) => {}
+    }
+  }
+  try writeToken(try j.emit_at(doc, cursor), rules, mut result, o)
+}
+
+fn accepts(i: Instruction, x: j.Value) -> Bool fails j.JsonError {
+  if i.op == SELECT { return truth(x) }
+  if len(i.path) == 0 { return try compare(i.b, x, i.literal) }
+  try compare(i.b, try follow(x, i.path), i.literal)
+}
+
+let noRegisters: List[j.Value] = []
+
+fn run(p: Program, doc: j.Value, mut result: Outcome, o: Options) -> Bool fails j.JsonError {
+  for guard in p.guards {
+    if not (try accepts(guard, doc)) { return true }
+  }
+  if len(p.code) == 0 { return try finish(doc, p.each, mut result, o) }
+  if len(p.code) == 1 {
+    if p.code[0].op == LITERAL { return try finish(p.code[0].literal, p.each, mut result, o) }
+    let item = try evaluate(p, p.code[0], doc, doc, noRegisters)
+    return try finish(item, p.each, mut result, o)
+  }
+  var regs = [j.null()]
+  for i in p.code {
+    if i.op == LITERAL { data.append(mut regs, i.literal); continue }
+    if i.op == SELECT or i.op == TEST {
+      let keep = if i.a == 0 { try accepts(i, doc) } else { try accepts(i, regs[i.a]) }
+      if not keep { return true }
+      data.append(mut regs, j.null())
+      continue
+    }
+    let item = if i.a == 0 { try evaluate(p, i, doc, doc, regs) } else { try evaluate(p, i, regs[i.a], doc, regs) }
+    if len(regs) == len(p.code) { return try finish(item, p.each, mut result, o) }
+    data.append(mut regs, item)
+  }
+  if p.result == 0 { return try finish(doc, p.each, mut result, o) }
+  try finish(regs[p.result], p.each, mut result, o)
+}
+
+export fn apply(program: Program, doc: j.Value, mut result: Outcome, o: Options) -> Bool {
+  if not program.enabled { return false }
+  match run(program, doc, mut result, o) {
+    Ok(done) => done
+    Err(_) => false
+  }
+}

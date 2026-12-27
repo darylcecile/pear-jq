@@ -1,0 +1,2566 @@
+module engine
+
+import std.data as data
+import std.files.{ Files }
+import value as v
+import value.{ Value }
+import environment as environment
+import output as output
+import ops as ops
+import ordering as ordering
+import ordering.{ Order }
+import builtin as builtin
+import paths as paths
+import formats as fmt
+import strings as strings
+import modules as modules
+import session as session
+import session.{ Session }
+import reducer as reducer
+
+// Each generator sends its results directly to the next filter. A false
+// return unwinds the producer immediately (including input and repeat).
+class Sink {
+  construct(tag: String, tree: Value, x: Value, env: Value, slot: Nat, next: List[Sink]) {
+  }
+}
+
+class Flow {
+  construct(out: Value, issue: Value, depth: Nat, slots: Map[Nat, Value]) {
+  }
+}
+
+fn none() -> Value {
+  v.make("null")
+}
+
+fn link(tag: String, tree: Value, x: Value, env: Value, sink: Sink, slot: Nat = 0) -> Sink {
+  Sink(tag, tree, x, env, slot, [sink])
+}
+
+fn reserve(mut flow: Flow, item: Value) -> Nat {
+  flow.depth += 1
+  let i = flow.depth
+  data.put(mut flow.slots, i, item)
+  return i
+}
+
+fn interrupt(mut flow: Flow, issue: Value) -> Bool {
+  flow.issue = issue with {}
+  return false
+}
+
+fn fail(mut flow: Flow, message: String) -> Bool {
+  interrupt(mut flow, v.make("error", message))
+}
+
+export fn run(tree: Value, x: Value, bindings: Value, mut ctx: Value) -> Value uses Files {
+  var offline = session.offline(ctx)
+  let result = execute(tree, x, bindings, mut offline)
+  ctx = offline.data with {}
+  return result
+}
+
+export fn execute(tree: Value, x: Value, bindings: Value, mut ctx: Session) -> Value uses Files {
+  collect(tree, x, bindings, true, mut ctx)
+}
+
+// Defer rows only for consumers that can skip materializing them.
+fn selective(t: Value, env: Value, operation: String) -> Bool {
+  if t.kind == "pipe" { return selective(t.items["0"], env, operation) }
+  if t.kind == "slice" and t.items["0"].kind == "id" {
+    let (lo, hi) = literalBounds(t)
+    return ops.validBound(lo) and ops.validBound(hi)
+  }
+  if t.kind != "call" { return false }
+  let key = signature(t.text, len(t.items))
+  if key in env.items { return false }
+  if key == "length/0" { return true }
+  if operation != "group_by" or key != "map/1" { return false }
+  var body = t.items["0"] with {}
+  var reads: List[Value] = []
+  return groupReads(mut body, env, mut reads) and len(reads) > 0
+}
+
+// Definitions, bindings and dynamic keys stay with the ordinary evaluator,
+// which must run them exactly once.
+export fn planSlurp(tree: Value, env: Value, mut order: Order) -> Bool {
+  if tree.kind == "pipe" and tree.items["0"].kind != "pipe" {
+    if not planSlurp(tree.items["0"], env, mut order) { return false }
+    if len(order.path) > 0 and order.operation in ["sort_by", "group_by"] {
+      order.deferred = selective(tree.items["1"], env, order.operation)
+    }
+    return true
+  }
+  if tree.kind == "each" { return tree.items["0"].kind == "id" }
+  if tree.kind == "slice" and tree.items["0"].kind == "id" {
+    let (lo, hi) = literalBounds(tree)
+    return ops.validBound(lo) and ops.validBound(hi)
+  }
+  if tree.kind != "call" { return false }
+  let key = signature(tree.text, len(tree.items))
+  if key in env.items { return false }
+  if key == "length/0" or key == "map/1" { return true }
+  if key in ["sort_by/1", "unique_by/1", "group_by/1"] {
+    if not ops.fieldPath(tree.items["0"], mut order.path) { return false }
+  } else if key != "sort/0" and key != "unique/0" {
+    return false
+  }
+  order.operation = tree.text + ""
+  return true
+}
+
+export fn executeSlurp(tree: Value, order: Order, env: Value, mut ctx: Session) -> Value uses Files {
+  var flow = Flow(v.make("stream"), none(), 0, {})
+  let sink = Sink("emit", none(), none(), none(), 0, [])
+  var ok = false
+  if order.operation == "" {
+    ok = orderedQuery(none(), order, tree, env, sink, mut flow, mut ctx)
+  } else if tree.kind == "pipe" {
+    ok = orderedQuery(none(), order, tree.items["1"], env, sink, mut flow, mut ctx)
+  } else {
+    ok = orderedSlice(none(), order, none(), none(), sink, mut flow, mut ctx)
+  }
+  if ok or flow.issue.kind == "cancel" { return v.owned(take flow.out) }
+  return v.owned(take flow.issue)
+}
+
+fn eval(tree: Value, x: Value, env: Value, mut ctx: Session) -> Value uses Files {
+  collect(tree, x, env, false, mut ctx)
+}
+
+fn collect(tree: Value, x: Value, env: Value, top: Bool, mut ctx: Session) -> Value uses Files {
+  var flow = Flow(v.make("stream"), none(), 0, {})
+  let tag = if top and ctx.live {
+    "emit"
+  } else {
+    "collect"
+  }
+  let sink = Sink(tag, none(), none(), none(), 0, [])
+  if generate(tree, x, env, sink, mut flow, mut ctx) or (top and flow.issue.kind == "cancel") {
+    return v.owned(take flow.out)
+  }
+  // Only results already sent to the caller survive a later error or halt.
+  if top and len(flow.out.items) > 0 {
+    flow.issue.items["outputs"] = v.owned(take flow.out)
+  } else if flow.out.deep {
+    v.release(take flow.out)
+  }
+  return v.owned(take flow.issue)
+}
+
+fn deliver(result: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if result.kind == "stream" {
+    for key in data.keys(result.items) {
+      if not send(result.items[key], sink, mut flow, mut ctx) {
+        return false
+      }
+    }
+    return true
+  }
+  if result.kind == "error" or result.kind == "halt" {
+    return interrupt(mut flow, result)
+  }
+  return send(result, sink, mut flow, mut ctx)
+}
+
+fn send(y: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let tag = sink.tag
+  if tag == "emit" {
+    return session.emit(mut ctx, y) or interrupt(mut flow, v.make("cancel"))
+  }
+  if tag == "collect" {
+    if y.deep {
+      let copy = ops.copyTree(y)
+      return sendOwned(take copy, sink, mut flow, mut ctx)
+    }
+    v.push(mut flow.out, y)
+    return true
+  }
+  if tag == "wrap" {
+    let count = v.integer(flow.slots[sink.slot])
+    flow.slots[sink.slot] = v.num(count + 1)
+    return true
+  }
+  if tag == "indexed" {
+    return indexedStep(y, sink, mut flow)
+  }
+  if tag == "replace" {
+    flow.out = ops.copyTree(y)
+    return true
+  }
+  if tag == "reduce" or tag == "foreach" {
+    return foldStep(y, sink, mut flow, mut ctx)
+  }
+  let next = sink.next[0]
+  let t = sink.tree
+  if tag == "pipe" {
+    return generate(t, y, sink.env, next, mut flow, mut ctx)
+  }
+  if tag == "each" {
+    if t.text == "?" and y.kind != "object" and y.kind != "array" {
+      return true
+    }
+    return iterate(y, next, mut flow, mut ctx)
+  }
+  if tag == "if" {
+    if v.truth(y) {
+      return generate(t.items["1"], sink.x, sink.env, next, mut flow, mut ctx)
+    }
+    if not ("2" in t.items) {
+      return send(sink.x, next, mut flow, mut ctx)
+    }
+    return generate(t.items["2"], sink.x, sink.env, next, mut flow, mut ctx)
+  }
+  if tag == "select" {
+    return not v.truth(y) or send(sink.x, next, mut flow, mut ctx)
+  }
+  if tag == "bind" {
+    return bind(t.items["1"], y, t.items["2"], sink.x, sink.env, next, mut flow, mut ctx)
+  }
+  if tag == "seed" {
+    // reduce consumes the original source input on its first seed. The
+    // seed generator itself and foreach retain the original input.
+    if t.kind == "reduce" {
+      if v.truth(flow.slots[sink.slot]) {
+        return fold(t, y, none(), sink.env, next, mut flow, mut ctx)
+      }
+      flow.slots[sink.slot] = v.flag(true)
+    }
+    return fold(t, y, sink.x, sink.env, next, mut flow, mut ctx)
+  }
+  if tag == "accumulate" {
+    data.put(mut flow.slots, sink.slot, y)
+    if "4" in t.items {
+      return generate(t.items["4"], y, sink.env, next, mut flow, mut ctx)
+    }
+    return send(y, next, mut flow, mut ctx)
+  }
+  if tag == "key" {
+    return objectStep(y, sink, mut flow, mut ctx)
+  }
+  if tag == "field" {
+    return addField(t.text, y, next, mut flow, mut ctx)
+  }
+  if tag == "assign" {
+    return assign(t, y, sink.x, sink.env, next, mut flow, mut ctx)
+  }
+  if tag == "pathKey" {
+    let item = ops.lookup(sink.x, y)
+    if item.kind == "error" {
+      return interrupt(mut flow, item)
+    }
+    var path = v.make("array")
+    v.push(mut path, y)
+    return send(path, next, mut flow, mut ctx)
+  }
+  if tag == "neg" {
+    return deliver(builtin.apply("_negate", y, v.make("array")), next, mut flow, mut ctx)
+  }
+  if tag == "index" {
+    return access(y, sink.x, t.text == "?", next, mut flow, mut ctx)
+  }
+  if tag == "lo" or tag == "hi" or tag == "slice" {
+    return sliceStep(y, sink, mut flow, mut ctx)
+  }
+  if tag == "binary" {
+    return deliver(ops.binary(t.text, y, sink.x), next, mut flow, mut ctx)
+  }
+  if tag == "right" {
+    let op = link(t.kind, v.make("op", t.text), y, none(), next)
+    return generate(t.items["0"], sink.x, sink.env, op, mut flow, mut ctx)
+  }
+  if tag == "bool" {
+    return send(v.flag(v.truth(y)), next, mut flow, mut ctx)
+  }
+  if tag == "and" or tag == "or" {
+    if v.truth(y) == (tag == "or") {
+      return send(v.flag(v.truth(y)), next, mut flow, mut ctx)
+    }
+    let test = link("bool", none(), none(), none(), next)
+    return generate(t, sink.x, sink.env, test, mut flow, mut ctx)
+  }
+  if tag == "//" {
+    if not v.truth(y) {
+      return true
+    }
+    flow.slots[sink.slot] = v.flag(true)
+    return send(y, next, mut flow, mut ctx)
+  }
+  if tag == "try" {
+    // An error in the consumer lies outside this try's scope.
+    if send(y, next, mut flow, mut ctx) {
+      return true
+    }
+    flow.slots[sink.slot] = v.flag(true)
+    return false
+  }
+  if tag == "argument" {
+    return argument(y, sink, mut flow, mut ctx)
+  }
+  if tag == "parameter" {
+    return parameterValue(y, sink, mut flow, mut ctx)
+  }
+  if tag == "INDEX" or tag == "JOIN" {
+    return row(y, sink, mut flow, mut ctx)
+  }
+  if tag == "debug" {
+    return debug(y, mut ctx)
+  }
+  if tag == "error" {
+    return interrupt(mut flow, builtin.apply("error", y, v.make("array")))
+  }
+  if tag == "count" {
+    return counted(t, y, sink.x, sink.env, next, mut flow, mut ctx)
+  }
+  if tag == "recurse" {
+    return recurse(t, y, sink.env, next, mut flow, mut ctx)
+  }
+  if tag == "loop" {
+    if v.truth(y) and not send(sink.x, next, mut flow, mut ctx) {
+      return false
+    }
+    if v.truth(y) != (t.text == "while") {
+      return true
+    }
+    let after = link("recurse", t, none(), sink.env, next)
+    return generate(t.items["1"], sink.x, sink.env, after, mut flow, mut ctx)
+  }
+  return consume(y, sink, mut flow, mut ctx)
+}
+
+fn generate(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let k = t.kind
+  if k == "id" {
+    return send(x, sink, mut flow, mut ctx)
+  }
+  if k == "literal" {
+    return send(t.items["0"], sink, mut flow, mut ctx)
+  }
+  if k == "var" {
+    if t.text in env.items {
+      return send(env.items[t.text], sink, mut flow, mut ctx)
+    }
+    if t.text == "ENV" {
+      return sendEnvironment(sink, mut flow, mut ctx)
+    }
+    return fail(mut flow, "$" + t.text + " is not defined")
+  }
+  if k == "call" or k == "tail" or k == "builtin" {
+    return callFilter(t, x, env, sink, mut flow, mut ctx)
+  }
+  if k == "pipe" {
+    return pipe(t.items["0"], t.items["1"], x, env, sink, mut flow, mut ctx)
+  }
+  if k == "comma" {
+    return generate(t.items["0"], x, env, sink, mut flow, mut ctx) and generate(t.items["1"], x, env, sink, mut flow, mut ctx)
+  }
+  if k == "each" or k == "neg" {
+    let after = link(k, v.make("op", t.text), none(), none(), sink)
+    return generate(t.items["0"], x, env, after, mut flow, mut ctx)
+  }
+  if k == "binary" or k == "index" {
+    return binary(t, x, env, sink, mut flow, mut ctx)
+  }
+  if k == "slice" {
+    let (lo, hi) = literalBounds(t)
+    if ops.validBound(lo) and ops.validBound(hi) {
+      let after = link("slice", v.make("op", t.text), lo, hi, sink)
+      return generate(t.items["0"], x, env, after, mut flow, mut ctx)
+    }
+    let after = link("lo", t, x, env, sink)
+    return generate(t.items["1"], x, env, after, mut flow, mut ctx)
+  }
+  if k == "if" or k == "bind" {
+    if k == "bind" and env.deep and t.items["1"].kind == "var" and single(t.items["0"]) {
+      let items = eval(t.items["0"], x, env, mut ctx)
+      if items.kind != "stream" {
+        return interrupt(mut flow, items)
+      }
+      if len(items.items) == 0 {
+        return true
+      }
+      return bindOwned(t, take items.items["0"], x, env, sink, mut flow, mut ctx)
+    }
+    if k == "if" {
+      let test = predicate(t.items["0"], x, env)
+      if test.kind == "error" {
+        return interrupt(mut flow, test)
+      }
+      if test.kind != "unknown" {
+        if v.truth(test) {
+          return generate(t.items["1"], x, env, sink, mut flow, mut ctx)
+        }
+        if not ("2" in t.items) {
+          return send(x, sink, mut flow, mut ctx)
+        }
+        return generate(t.items["2"], x, env, sink, mut flow, mut ctx)
+      }
+    }
+    let after = link(k, t, x, env, sink)
+    return generate(t.items["0"], x, env, after, mut flow, mut ctx)
+  }
+  if k == "array" {
+    if len(t.items) == 0 {
+      return send(v.make("array"), sink, mut flow, mut ctx)
+    }
+    var result = eval(t.items["0"], x, env, mut ctx)
+    if result.kind != "stream" {
+      return interrupt(mut flow, result)
+    }
+    result.kind = "array"
+    return sendOwned(take result, sink, mut flow, mut ctx)
+  }
+  if k == "object" {
+    return buildObject(t, 0, v.make("object"), x, env, sink, mut flow, mut ctx)
+  }
+  if k == "reduce" or k == "foreach" {
+    let seed = t.items["2"]
+    if seed.kind == "literal" {
+      return fold(t, seed.items["0"], x, env, sink, mut flow, mut ctx)
+    }
+    if seed.kind == "id" {
+      return fold(t, x, x, env, sink, mut flow, mut ctx)
+    }
+    if (seed.kind == "array" or seed.kind == "object") and len(seed.items) == 0 {
+      return fold(t, seed, x, env, sink, mut flow, mut ctx)
+    }
+    if k == "foreach" {
+      let after = link("seed", t, x, env, sink)
+      return generate(seed, x, env, after, mut flow, mut ctx)
+    }
+    let slot = reserve(mut flow, v.flag(false))
+    let after = link("seed", t, x, env, sink, slot)
+    let ok = generate(seed, x, env, after, mut flow, mut ctx)
+    flow.depth -= 1
+    return ok
+  }
+  if k == "def" {
+    return define(t, x, env, sink, mut flow, mut ctx)
+  }
+  if k == "recurse" {
+    return descend(x, sink, mut flow, mut ctx)
+  }
+  if k == "update" {
+    let rhs = t.items["1"]
+    if t.text == "|=" {
+      return assign(t, rhs, x, env, sink, mut flow, mut ctx)
+    }
+    if rhs.kind == "literal" {
+      return assign(t, rhs.items["0"], x, env, sink, mut flow, mut ctx)
+    }
+    let after = link("assign", t, x, env, sink)
+    return generate(rhs, x, env, after, mut flow, mut ctx)
+  }
+  if k == "optional" and t.items["0"].kind in ["each", "index", "slice"] {
+    return generate(t.items["0"] with { text: "?" }, x, env, sink, mut flow, mut ctx)
+  }
+  if k == "try" or k == "optional" {
+    return attempt(t, x, env, sink, mut flow, mut ctx)
+  }
+  if k == "label" {
+    let id = v.integer(v.get(ctx.data, "#label"))
+    v.put(mut ctx.data, "#label", v.num(id + 1))
+    var marker = v.make("object")
+    v.put(mut marker, "__jq", v.num(id))
+    var local = env with {}
+    v.put(mut local, "*label-" + t.text, marker)
+    if generate(t.items["0"], x, local, sink, mut flow, mut ctx) {
+      return true
+    }
+    return flow.issue.kind == "error" and "0" in flow.issue.items and ops.compare(flow.issue.items["0"], marker) == 0
+  }
+  if k == "break" {
+    let key = "*label-" + t.text
+    if not (key in env.items) {
+      return fail(mut flow, "$" + key + " is not defined")
+    }
+    return interrupt(mut flow, builtin.apply("error", env.items[key], v.make("array")))
+  }
+  if k == "error" {
+    return interrupt(mut flow, t)
+  }
+  if k == "null" {
+    return send(none(), sink, mut flow, mut ctx)
+  }
+  return fail(mut flow, "Unknown filter: " + k)
+}
+
+fn predicate(t: Value, x: Value, env: Value) -> Value {
+  if t.kind == "id" {
+    return v.flag(v.truth(x))
+  }
+  if t.kind == "var" and t.text in env.items {
+    return v.flag(v.truth(env.items[t.text]))
+  }
+  return scalar(t, x, env)
+}
+
+// These expressions produce exactly one value or an error and cannot read
+// input or run user code. An unknown result leaves all work to the generator.
+fn scalar(t: Value, x: Value, env: Value) -> Value {
+  if t.kind == "call" and t.text == "length" and len(t.items) == 0 and not ("length/0" in env.items) {
+    return builtin.apply("length", x, v.make("array"))
+  }
+  if t.kind == "literal" {
+    return v.at(t, 0)
+  }
+  if t.kind == "id" {
+    return x with {}
+  }
+  if t.kind == "var" and t.text in env.items {
+    return v.get(env, t.text)
+  }
+  if t.kind != "index" and t.kind != "binary" {
+    return v.make("unknown")
+  }
+  if t.text in ["and", "or", "//", "?"] {
+    return v.make("unknown")
+  }
+  let left = t.items["0"]
+  let right = t.items["1"]
+  if right.kind == "literal" {
+    return scalarLeft(t, left, right.items["0"], x, env)
+  }
+  let key = scalar(right, x, env)
+  if key.kind == "unknown" or key.kind == "error" {
+    return key
+  }
+  return scalarLeft(t, left, key, x, env)
+}
+
+fn scalarLeft(t: Value, left: Value, right: Value, x: Value, env: Value) -> Value {
+  if left.kind == "id" {
+    if t.kind == "index" {
+      return ops.lookup(x, right)
+    }
+    return ops.binary(t.text, x, right)
+  }
+  let value = scalar(left, x, env)
+  if value.kind == "unknown" or value.kind == "error" {
+    return value
+  }
+  if t.kind == "index" {
+    return ops.lookup(value, right)
+  }
+  return ops.binary(t.text, value, right)
+}
+
+fn references(t: Value, name: String) -> Bool {
+  if t.kind == "literal" {
+    return false
+  }
+  if t.kind == "var" {
+    return t.text == name
+  }
+  for key in data.keys(t.items) {
+    if references(t.items[key], name) {
+      return true
+    }
+  }
+  return false
+}
+
+// Only evaluate pure, single-result conversions with literal arguments.
+// A user definition or filter parameter can shadow any of these names.
+fn constantCalls(t: Value, x: Value, env: Value) -> Value {
+  if t.kind == "pipe" {
+    let value = constantCalls(t.items["0"], x, env)
+    if value.kind == "unknown" or value.kind == "error" {
+      return value
+    }
+    return constantCalls(t.items["1"], value, env)
+  }
+  if t.kind != "call" {
+    return v.make("unknown")
+  }
+  let key = signature(t.text, len(t.items))
+  if key in env.items {
+    return v.make("unknown")
+  }
+  if key in ["type/0", "length/0", "not/0", "ascii_upcase/0", "ascii_downcase/0", "gmtime/0", "mktime/0", "fromdate/0", "todate/0"] {
+    return builtin.apply(t.text, x, v.make("array"))
+  }
+  if key in ["startswith/1", "endswith/1", "strptime/1", "strftime/1"] and t.items["0"].kind == "literal" {
+    var args = v.make("array")
+    v.put(mut args, "0", t.items["0"].items["0"])
+    return builtin.apply(t.text, x, args)
+  }
+  return v.make("unknown")
+}
+
+// The consumer is reused for every result from the producer. Fold only its
+// private copy, leaving failures in place until the expression is reached.
+fn foldPipes(mut t: Value, env: Value) {
+  if t.kind != "pipe" and t.kind != "binary" {
+    return
+  }
+  if t.kind == "pipe" and t.items["0"].kind == "literal" {
+    let value = constantCalls(t.items["1"], t.items["0"].items["0"], env)
+    if value.kind != "unknown" and value.kind != "error" {
+      t = v.make("literal")
+      v.push(mut t, value)
+    }
+    return
+  }
+  foldPipes(mut t.items["0"], env)
+  foldPipes(mut t.items["1"], env)
+}
+
+fn pipe(left: Value, right: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if left.kind == "id" {
+    return generate(right, x, env, sink, mut flow, mut ctx)
+  }
+  if left.kind == "var" and left.text in env.items {
+    return generate(right, env.items[left.text], env, sink, mut flow, mut ctx)
+  }
+  if left.kind == "call" and left.text == "select" and len(left.items) == 1 and not ("select/1" in env.items) {
+    let test = predicate(left.items["0"], x, env)
+    if test.kind == "error" {
+      return interrupt(mut flow, test)
+    }
+    if test.kind != "unknown" {
+      return not v.truth(test) or generate(right, x, env, sink, mut flow, mut ctx)
+    }
+  }
+  if left.kind == "each" and left.items["0"].kind == "id" and (x.kind == "array" or x.kind == "object") {
+    for key in data.keys(x.items) {
+      if not generate(right, x.items[key], env, sink, mut flow, mut ctx) {
+        return false
+      }
+    }
+    return true
+  }
+  if left.kind == "index" and left.items["0"].kind == "id" and left.items["1"].kind == "literal" {
+    let key = left.items["1"].items["0"]
+    if x.kind == "object" and key.kind == "string" and key.text in x.items {
+      return generate(right, x.items[key.text], env, sink, mut flow, mut ctx)
+    }
+    if x.kind == "array" and key.kind == "number" and key.text in x.items {
+      return generate(right, x.items[key.text], env, sink, mut flow, mut ctx)
+    }
+  }
+  if (env.deep or x.deep) and single(left) {
+    let items = eval(left, x, env, mut ctx)
+    if items.kind != "stream" {
+      return interrupt(mut flow, items)
+    }
+    if len(items.items) == 0 {
+      return true
+    }
+    let accepted = generate(right, items.items["0"], env, sink, mut flow, mut ctx)
+    if items.deep {
+      v.release(take items)
+    }
+    return accepted
+  }
+  if left.kind == "index" or left.kind == "binary" or left.kind == "var" or left.kind == "literal" {
+    let value = scalar(left, x, env)
+    if value.kind == "error" {
+      return interrupt(mut flow, value)
+    }
+    if value.kind != "unknown" {
+      return generate(right, value, env, sink, mut flow, mut ctx)
+    }
+  }
+  // Don't capture a deep variable in a continuation that never reads it.
+  if env.deep {
+    var needed = v.make("object")
+    for name in data.keys(env.items) {
+      if env.items[name].deep {
+        if references(right, name) {
+          return fail(mut flow, "Cannot capture a deeply nested value in a generator")
+        }
+      } else {
+        v.put(mut needed, name, env.items[name])
+      }
+    }
+    let after = link("pipe", right, none(), needed, sink)
+    return generate(left, x, env, after, mut flow, mut ctx)
+  }
+  var after = link("pipe", right, none(), env, sink)
+  foldPipes(mut after.tree, env)
+  return generate(left, x, env, after, mut flow, mut ctx)
+}
+
+fn iterate(x: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if x.kind != "array" and x.kind != "object" {
+    return fail(mut flow, "Cannot iterate over " + fmt.describe(x))
+  }
+  for key in data.keys(x.items) {
+    if not send(x.items[key], sink, mut flow, mut ctx) {
+      return false
+    }
+  }
+  return true
+}
+
+fn access(x: Value, key: Value, optional: Bool, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if x.kind == "object" and key.kind == "string" and key.text in x.items {
+    return send(x.items[key.text], sink, mut flow, mut ctx)
+  }
+  if x.kind == "array" and key.kind == "number" and key.text in x.items {
+    return send(x.items[key.text], sink, mut flow, mut ctx)
+  }
+  if x.kind == "array" and key.kind == "number" and key.text.starts_with("-") {
+    let i = v.signed(len(x.items)) + v.integer(key)
+    if i >= 0 and v.nat(i) < len(x.items) {
+      return send(x.items[i.to_string()], sink, mut flow, mut ctx)
+    }
+  }
+  let result = ops.lookup(x, key)
+  if optional and result.kind == "error" {
+    return true
+  }
+  return deliver(result, sink, mut flow, mut ctx)
+}
+
+fn binary(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let a = t.items["0"]
+  let b = t.items["1"]
+  if t.text == "//" {
+    let i = reserve(mut flow, v.flag(false))
+    let after = link("//", none(), none(), none(), sink, i)
+    let ok = generate(a, x, env, after, mut flow, mut ctx)
+    flow.depth -= 1
+    if not ok {
+      return false
+    }
+    return v.truth(flow.slots[i]) or generate(b, x, env, sink, mut flow, mut ctx)
+  }
+  if t.text == "and" or t.text == "or" {
+    let after = link(t.text, b, x, env, sink)
+    return generate(a, x, env, after, mut flow, mut ctx)
+  }
+  if t.kind == "binary" and (env.deep or x.deep) {
+    if a.kind == "id" and b.kind == "id" {
+      return borrowedBinary(t.text, x, x, true, sink, mut flow, mut ctx)
+    }
+    if a.kind == "var" and b.kind == "var" and a.text in env.items and b.text in env.items {
+      return borrowedBinary(t.text, env.items[a.text], env.items[b.text], a.text == b.text, sink, mut flow, mut ctx)
+    }
+  }
+  // jq evaluates the right operand first, then reruns the left per result.
+  if t.kind == "index" and a.kind == "id" and b.kind == "neg" and b.items["0"].kind == "literal" {
+    let key = independentValue(b, env)
+    if key.kind == "error" { return interrupt(mut flow, key) }
+    return access(x, key, t.text == "?", sink, mut flow, mut ctx)
+  }
+  if x.deep and t.kind == "index" and a.kind == "id" and single(b) {
+    let keys = eval(b, x, env, mut ctx)
+    if keys.kind != "stream" {
+      return interrupt(mut flow, keys)
+    }
+    if len(keys.items) == 0 {
+      return true
+    }
+    let ok = access(x, keys.items["0"], t.text == "?", sink, mut flow, mut ctx)
+    if keys.deep {
+      v.release(take keys)
+    }
+    return ok
+  }
+  if b.kind == "literal" {
+    let y = b.items["0"]
+    if t.kind == "index" and a.kind == "id" {
+      return access(x, y, t.text == "?", sink, mut flow, mut ctx)
+    }
+    if t.text != "?" {
+      let result = scalarLeft(t, a, y, x, env)
+      if result.kind != "unknown" {
+        return deliver(result, sink, mut flow, mut ctx)
+      }
+    }
+    let after = link(t.kind, v.make("op", t.text), y, none(), sink)
+    return generate(a, x, env, after, mut flow, mut ctx)
+  }
+  let after = link("right", t, x, env, sink)
+  return generate(b, x, env, after, mut flow, mut ctx)
+}
+
+// A recursive merge of an object with itself preserves all fields. It still
+// visits every object-valued child and obeys jq's merge-depth contract.
+fn mergeDepth(x: Value, depth: Nat) -> Bool {
+  if depth > 10000 {
+    return false
+  }
+  for key in data.keys(x.items) {
+    let item = x.items[key]
+    if item.kind == "object" and not mergeDepth(item, depth + 1) {
+      return false
+    }
+  }
+  return true
+}
+
+fn borrowedBinary(op: String, a: Value, b: Value, same: Bool, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if same and a.kind == "object" and (op == "+" or op == "*") {
+    if op == "*" and not mergeDepth(a, 0) {
+      return fail(mut flow, "Object merge too deep")
+    }
+    return send(a, sink, mut flow, mut ctx)
+  }
+  return deliver(ops.binary(op, a, b), sink, mut flow, mut ctx)
+}
+
+// Literal bounds need no captured input. A generator still evaluates the
+// lower bound first and runs the upper bound once for each result.
+fn sliceBound(t: Value) -> Value {
+  if t.kind == "null" {
+    return none()
+  }
+  if t.kind == "literal" or (t.kind == "neg" and t.items["0"].kind == "literal" and t.items["0"].items["0"].kind == "number") {
+    return independentValue(t, none())
+  }
+  return v.make("unknown")
+}
+
+fn literalBounds(t: Value) -> (Value, Value) {
+  let lo = sliceBound(t.items["1"])
+  if "2" in t.items { return (lo, sliceBound(t.items["2"])) }
+  return (lo, none())
+}
+
+fn sliceStep(y: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let t = sink.tree
+  let next = sink.next[0]
+  if sink.tag == "lo" {
+    let i = reserve(mut flow, y)
+    let after = link("hi", t, sink.x, sink.env, next, i)
+    let ok = generate(v.at(t, 2), sink.x, sink.env, after, mut flow, mut ctx)
+    flow.depth -= 1
+    return ok
+  }
+  if sink.tag == "hi" {
+    let after = link("slice", v.make("op", t.text), flow.slots[sink.slot], y, next)
+    return generate(t.items["0"], sink.x, sink.env, after, mut flow, mut ctx)
+  }
+  let result = ops.cut(y, sink.x, sink.env)
+  if t.text == "?" and result.kind == "error" {
+    return true
+  }
+  return deliverOwned(take result, next, mut flow, mut ctx)
+}
+
+fn attempt(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let i = reserve(mut flow, v.flag(false))
+  let after = link("try", none(), none(), none(), sink, i)
+  let ok = generate(t.items["0"], x, env, after, mut flow, mut ctx)
+  flow.depth -= 1
+  if ok {
+    return true
+  }
+  if flow.issue.kind != "error" or v.truth(flow.slots[i]) {
+    return false
+  }
+  if not ("1" in t.items) or t.items["1"].kind == "null" {
+    return true
+  }
+  let err = if "0" in flow.issue.items {
+    v.at(flow.issue, 0)
+  } else {
+    v.str(flow.issue.text)
+  }
+  return generate(t.items["1"], err, env, sink, mut flow, mut ctx)
+}
+
+fn buildObject(t: Value, offset: Nat, obj: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  var i = offset
+  var partial = obj with {}
+  while i < len(t.items) {
+    let pair = t.items[i.to_string()]
+    if pair.items["0"].kind != "literal" {
+      break
+    }
+    let key = pair.items["0"].items["0"]
+    if key.kind != "string" {
+      break
+    }
+    let field = pair.items["1"]
+    if field.kind == "id" and x.deep {
+      partial.deep = true
+      partial.items[key.text] = ops.copyTree(x)
+    } else if field.kind == "var" and field.text in env.items and env.items[field.text].deep {
+      partial.deep = true
+      partial.items[key.text] = ops.copyTree(env.items[field.text])
+    } else if field.kind == "id" {
+      v.put(mut partial, key.text, x)
+    } else {
+      let value = scalar(field, x, env)
+      if value.kind == "unknown" {
+        break
+      }
+      if value.kind == "error" {
+        return interrupt(mut flow, value)
+      }
+      partial.items[key.text] = v.owned(take value)
+    }
+    i += 1
+  }
+  if i == len(t.items) {
+    return sendOwned(take partial, sink, mut flow, mut ctx)
+  }
+  let pair = t.items[i.to_string()]
+  let slot = reserve(mut flow, partial)
+  flow.slots[slot].text = i.to_string()
+  let after = link("key", t, x, env, sink, slot)
+  let ok = generate(pair.items["0"], x, env, after, mut flow, mut ctx)
+  flow.depth -= 1
+  return ok
+}
+
+fn objectStep(y: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if y.kind != "string" {
+    return fail(mut flow, "Cannot use " + fmt.describe(y) + " as object key")
+  }
+  let index = flow.slots[sink.slot].text + ""
+  let field = sink.tree.items[index].items["1"]
+  if field.kind == "shorthand" {
+    let value = ops.lookup(sink.x, y)
+    if value.kind == "error" {
+      return interrupt(mut flow, value)
+    }
+    return addField(y.text, value, sink, mut flow, mut ctx)
+  }
+  // The key expression may own other slots until its generator resumes.
+  let after = link("field", y, none(), none(), sink)
+  return generate(field, sink.x, sink.env, after, mut flow, mut ctx)
+}
+
+fn addField(key: String, value: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let i = v.nat(v.integer(flow.slots[sink.slot]))
+  var obj = flow.slots[sink.slot] with { text: "" }
+  v.put(mut obj, key, value)
+  return buildObject(sink.tree, i + 1, obj, sink.x, sink.env, sink.next[0], mut flow, mut ctx)
+}
+
+fn assign(t: Value, rhs: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  match paths.update(t.items["0"], t.text, rhs, x, env, mut ctx, eval) {
+    Ok(updated) => send(updated, sink, mut flow, mut ctx)
+    Err(issue) => interrupt(mut flow, issue)
+  }
+}
+
+fn clearPattern(p: Value, mut local: Value) {
+  if p.kind == "var" {
+    v.put(mut local, p.text, none())
+    return
+  }
+  if p.kind == "pair" {
+    clearPattern(p.items["1"], mut local)
+    return
+  }
+  for key in data.keys(p.items) {
+    clearPattern(p.items[key], mut local)
+  }
+}
+
+fn unpack(p: Value, y: Value, env: Value, local: Value, mut ctx: Session) -> Value {
+  var matches = v.make("stream")
+  if p.kind == "var" {
+    var bound = local with {}
+    v.put(mut bound, p.text, y)
+    v.push(mut matches, bound)
+    return matches
+  }
+  if p.text == "?//" {
+    var base = local with {}
+    clearPattern(p, mut base)
+    let first = unpack(p.items["0"], y, env, base, mut ctx)
+    if first.kind != "error" {
+      return first
+    }
+    return unpack(p.items["1"], y, env, base, mut ctx)
+  }
+  v.push(mut matches, local)
+  for key in data.keys(p.items) {
+    let item = p.items[key]
+    var next = v.make("stream")
+    for k in data.keys(matches.items) {
+      var keys = v.make("stream")
+      if p.kind == "array" {
+        v.push(mut keys, v.make("number", key))
+      } else {
+        keys = eval(item.items["0"], y, env, mut ctx)
+        if keys.kind != "stream" {
+          return keys
+        }
+      }
+      for j in data.keys(keys.items) {
+        let child = ops.lookup(y, keys.items[j])
+        if child.kind == "error" {
+          return child
+        }
+        let sub = if p.kind == "array" {
+          item
+        } else {
+          item.items["1"]
+        }
+        let choices = unpack(sub, child, env, matches.items[k], mut ctx)
+        if choices.kind != "stream" {
+          return choices
+        }
+        for id in data.keys(choices.items) {
+          v.push(mut next, choices.items[id])
+        }
+      }
+    }
+    matches = next
+  }
+  return matches
+}
+
+fn bind(p: Value, y: Value, body: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  var local = env with { kind: "object" }
+  if p.text == "?//" {
+    clearPattern(p, mut local)
+    if bind(p.items["0"], y, body, x, local, sink, mut flow, mut ctx) {
+      return true
+    }
+    if flow.issue.kind != "error" {
+      return false
+    }
+    return bind(p.items["1"], y, body, x, local, sink, mut flow, mut ctx)
+  }
+  if p.kind == "var" {
+    v.put(mut local, p.text, y)
+    return generate(body, x, local, sink, mut flow, mut ctx)
+  }
+  let matches = unpack(p, y, env, local, mut ctx)
+  if matches.kind != "stream" {
+    return interrupt(mut flow, matches)
+  }
+  for key in data.keys(matches.items) {
+    if not generate(body, x, matches.items[key], sink, mut flow, mut ctx) {
+      return false
+    }
+  }
+  return true
+}
+
+fn fold(t: Value, seed: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if t.kind == "reduce" {
+    let reduced = reducer.run(t, seed, x, env, mut ctx)
+    if reduced.kind != "unknown" {
+      return deliverOwned(take reduced, sink, mut flow, mut ctx)
+    }
+    if t.items["1"].kind == "var" {
+      if seed.kind == "array" and not seed.deep and not env.deep and indexedAssignment(t.items["3"], t.items["1"].text, env) {
+        return indexedFold(t, seed, x, env, sink, mut flow, mut ctx)
+      }
+      var layers = v.make("array")
+      if wrapping(t.items["3"], mut layers) {
+        return wrapFold(t.items["0"], seed, layers, x, env, sink, mut flow, mut ctx)
+      }
+    }
+    // Keep the accumulator local so the completed value can be moved out
+    // of its slot. A mutable borrow does not permit taking a field in Pear.
+    var inner = Flow(none(), none(), 0, {})
+    let slot = reserve(mut inner, seed)
+    let after = Sink("reduce", t, none(), env, slot, [])
+    let ok = generate(t.items["0"], x, env, after, mut inner, mut ctx)
+    let final = v.owned(take inner.slots[slot])
+    if not ok {
+      if final.deep {
+        v.release(take final)
+      }
+      return interrupt(mut flow, inner.issue)
+    }
+    return sendOwned(take final, sink, mut flow, mut ctx)
+  }
+  let i = reserve(mut flow, seed)
+  let after = link(t.kind, t, none(), env, sink, i)
+  let ok = generate(t.items["0"], x, env, after, mut flow, mut ctx)
+  flow.depth -= 1
+  return ok
+}
+
+// No part of an optimized assignment may inspect the partial array or
+// generate multiple results. Only follow lookups rooted in a bound value.
+fn independent(expr: Value, name: String, env: Value) -> Bool {
+  if expr.kind == "literal" {
+    return true
+  }
+  if expr.kind == "var" {
+    return expr.text == name or expr.text in env.items
+  }
+  if expr.kind == "neg" {
+    return expr.items["0"].kind == "literal"
+  }
+  if expr.kind != "index" {
+    return false
+  }
+  let base = expr.items["0"]
+  let key = expr.items["1"]
+  if base.kind == "neg" or key.kind == "neg" {
+    return false
+  }
+  return independent(base, name, env) and independent(key, name, env)
+}
+
+fn independentValue(expr: Value, env: Value) -> Value {
+  if expr.kind == "neg" {
+    return builtin.apply("_negate", expr.items["0"].items["0"], v.make("array"))
+  }
+  return scalar(expr, none(), env)
+}
+
+fn indexedAssignment(update: Value, name: String, env: Value) -> Bool {
+  if update.kind != "update" or update.text != "=" {
+    return false
+  }
+  let lhs = update.items["0"]
+  return lhs.kind == "index" and lhs.items["0"].kind == "id" and independent(lhs.items["1"], name, env) and independent(update.items["1"], name, env)
+}
+
+fn indexedStep(row: Value, sink: Sink, mut flow: Flow) -> Bool {
+  var local = sink.env with {}
+  v.put(mut local, sink.x.text, row)
+  // The replacement is evaluated before the assignment path, even on error.
+  let item = independentValue(sink.tree.items["1"], local)
+  if item.kind == "error" {
+    return interrupt(mut flow, item)
+  }
+  let key = independentValue(sink.tree.items["0"].items["1"], local)
+  if key.kind == "error" {
+    return interrupt(mut flow, key)
+  }
+  let issue = ops.sparseWrite(mut flow.out, key, item)
+  return issue == "" or fail(mut flow, issue)
+}
+
+fn indexedFold(t: Value, seed: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  var inner = Flow(v.make("sparse", len(seed.items).to_string()), none(), 0, {})
+  for key in data.keys(seed.items) {
+    if seed.items[key].kind != "null" {
+      v.put(mut inner.out, key, seed.items[key])
+    }
+  }
+  let writer = Sink("indexed", t.items["3"], t.items["1"], env, 0, [])
+  if not generate(t.items["0"], x, env, writer, mut inner, mut ctx) {
+    return interrupt(mut flow, inner.issue)
+  }
+  return consumeIndexed(inner.out, sink, mut flow, mut ctx)
+}
+
+fn consumeIndexed(builder: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if sink.tag == "pipe" {
+    return indexedQuery(builder, sink.tree, sink.env, sink.next[0], mut flow, mut ctx)
+  }
+  if sink.tag == "index" or sink.tag == "slice" {
+    let value = if sink.tag == "index" {
+      ops.sparseLookup(builder, sink.x)
+    } else {
+      ops.sparseSlice(builder, sink.x, sink.env)
+    }
+    if sink.tree.text == "?" and value.kind == "error" {
+      return true
+    }
+    return deliver(value, sink.next[0], mut flow, mut ctx)
+  }
+  let array = ops.sparseSlice(builder, none(), none())
+  return sendOwned(take array, sink, mut flow, mut ctx)
+}
+
+fn indexedQuery(builder: Value, t: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if t.kind == "pipe" {
+    let after = link("pipe", t.items["1"], none(), env, sink)
+    return indexedQuery(builder, t.items["0"], env, after, mut flow, mut ctx)
+  }
+  if t.kind == "comma" {
+    return indexedQuery(builder, t.items["0"], env, sink, mut flow, mut ctx) and indexedQuery(builder, t.items["1"], env, sink, mut flow, mut ctx)
+  }
+  if t.kind == "array" and "0" in t.items {
+    var inner = Flow(v.make("array"), none(), 0, {})
+    let collect = Sink("collect", none(), none(), none(), 0, [])
+    if not indexedQuery(builder, t.items["0"], env, collect, mut inner, mut ctx) {
+      return interrupt(mut flow, inner.issue)
+    }
+    return sendOwned(take inner.out, sink, mut flow, mut ctx)
+  }
+  if t.kind == "id" {
+    return consumeIndexed(builder, sink, mut flow, mut ctx)
+  }
+  if t.kind == "call" and len(t.items) == 0 and not (signature(t.text, 0) in env.items) {
+    if t.text == "length" {
+      return send(v.num(v.integer(builder)), sink, mut flow, mut ctx)
+    }
+    if t.text == "first" or t.text == "last" {
+      let pos = if t.text == "first" {
+        v.num(0)
+      } else {
+        v.num(-1)
+      }
+      return send(ops.sparseLookup(builder, pos), sink, mut flow, mut ctx)
+    }
+  }
+  if t.kind == "index" and t.items["0"].kind == "id" and independent(t.items["1"], "", env) {
+    let key = independentValue(t.items["1"], env)
+    if key.kind == "error" {
+      return interrupt(mut flow, key)
+    }
+    return deliver(ops.sparseLookup(builder, key), sink, mut flow, mut ctx)
+  }
+  if t.kind == "slice" and t.items["0"].kind == "id" {
+    let lo = t.items["1"]
+    let hi = v.at(t, 2)
+    if (lo.kind == "null" or independent(lo, "", env)) and (hi.kind == "null" or independent(hi, "", env)) {
+      let begin = if lo.kind == "null" {
+        none()
+      } else {
+        independentValue(lo, env)
+      }
+      if begin.kind == "error" {
+        return interrupt(mut flow, begin)
+      }
+      let end = if hi.kind == "null" {
+        none()
+      } else {
+        independentValue(hi, env)
+      }
+      if end.kind == "error" {
+        return interrupt(mut flow, end)
+      }
+      return deliver(ops.sparseSlice(builder, begin, end), sink, mut flow, mut ctx)
+    }
+  }
+  // Nothing beyond this boundary can observe the internal representation.
+  let array = ops.sparseSlice(builder, none(), none())
+  return generate(t, array, env, sink, mut flow, mut ctx)
+}
+
+fn deliverOwned(take result: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if result.kind == "stream" or result.kind == "error" or result.kind == "halt" {
+    let ok = deliver(result, sink, mut flow, mut ctx)
+    if result.deep {
+      v.release(take result)
+    }
+    return ok
+  }
+  return sendOwned(take result, sink, mut flow, mut ctx)
+}
+
+fn sendOwned(take final: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if sink.tag == "collect" {
+    let key = len(flow.out.items).to_string()
+    if final.deep {
+      flow.out.deep = true
+    }
+    flow.out.items[key] = v.owned(take final)
+    return true
+  }
+  if sink.tag == "replace" {
+    flow.out = v.owned(take final)
+    return true
+  }
+  if final.deep and sink.tag == "bind" and sink.tree.items["1"].kind == "var" {
+    return bindOwned(sink.tree, take final, sink.x, sink.env, sink.next[0], mut flow, mut ctx)
+  }
+  let accepted = send(final, sink, mut flow, mut ctx)
+  if final.deep {
+    v.release(take final)
+  }
+  return accepted
+}
+
+fn bindOwned(t: Value, take value: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  var local = ops.copyTree(env)
+  let name = t.items["1"].text
+  local.deep = true
+  if name in local.items and local.items[name].deep {
+    v.release(take local.items[name])
+  }
+  local.items[name] = v.owned(take value)
+  let ok = generate(t.items["2"], x, local, sink, mut flow, mut ctx)
+  v.release(take local)
+  return ok
+}
+
+// Only accept updates that return one value, use the accumulator exactly
+// once, and do not evaluate a key, variable, or effectful expression.
+fn wrapping(t: Value, mut layers: Value) -> Bool {
+  if t.kind == "id" {
+    return true
+  }
+  if t.kind == "pipe" {
+    return wrapping(t.items["0"], mut layers) and wrapping(t.items["1"], mut layers)
+  }
+  if len(t.items) != 1 {
+    return false
+  }
+  if t.kind == "array" {
+    if not wrapping(t.items["0"], mut layers) {
+      return false
+    }
+    v.push(mut layers, v.make("array", "0"))
+    return true
+  }
+  if t.kind != "object" {
+    return false
+  }
+  let pair = t.items["0"]
+  let key = pair.items["0"]
+  if key.kind != "literal" or key.items["0"].kind != "string" {
+    return false
+  }
+  if not wrapping(pair.items["1"], mut layers) {
+    return false
+  }
+  v.push(mut layers, v.make("object", key.items["0"].text))
+  return true
+}
+
+fn wrapFold(source: Value, seed: Value, layers: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  // Run the source normally, including its side effects, errors and breaks.
+  let slot = reserve(mut flow, v.num(0))
+  let counter = Sink("wrap", none(), none(), none(), slot, [])
+  let ok = generate(source, x, env, counter, mut flow, mut ctx)
+  flow.depth -= 1
+  if not ok {
+    return false
+  }
+  let count = v.nat(v.integer(flow.slots[slot]))
+  if count == 0 or len(layers.items) == 0 {
+    return send(seed, sink, mut flow, mut ctx)
+  }
+  let steps = data.values(layers.items)
+  var current: Map[Nat, Value] = {}
+  current[0] = ops.copyTree(seed)
+  var depth = 0
+  repeat count {
+    for step in steps {
+      let child = v.owned(take current[0])
+      current[0] = v.make(step.kind)
+      depth += 1
+      current[0].deep = child.deep or v.deepTree(depth)
+      current[0].items[step.text] = v.owned(take child)
+    }
+  }
+  return sendOwned(take current[0], sink, mut flow, mut ctx)
+}
+
+fn foldStep(y: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let p = sink.tree.items["1"]
+  if p.kind == "var" {
+    var local = sink.env with {}
+    v.put(mut local, p.text, y)
+    return accumulate(local, sink, mut flow, mut ctx)
+  }
+  let matches = unpack(p, y, sink.env, sink.env, mut ctx)
+  if matches.kind != "stream" {
+    return interrupt(mut flow, matches)
+  }
+  for key in data.keys(matches.items) {
+    if not accumulate(matches.items[key], sink, mut flow, mut ctx) {
+      return false
+    }
+  }
+  return true
+}
+
+fn accumulate(local: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let t = sink.tree
+  let i = sink.slot
+  if t.kind == "reduce" {
+    let update = t.items["3"]
+    let result = scalar(update, flow.slots[i], local)
+    if result.kind == "error" {
+      return interrupt(mut flow, result)
+    }
+    if result.kind != "unknown" {
+      flow.slots[i] = v.owned(take result)
+      return true
+    }
+    // A generator may yield several updates. jq uses the last one, or null
+    // for an empty stream. Borrow the previous value until the update ends.
+    var inner = Flow(none(), none(), 0, {})
+    let last = Sink("replace", none(), none(), none(), 0, [])
+    if not generate(update, flow.slots[i], local, last, mut inner, mut ctx) {
+      return interrupt(mut flow, inner.issue)
+    }
+    flow.slots[i] = v.owned(take inner.out)
+    return true
+  }
+  let previous = flow.slots[i] with {}
+  flow.slots[i] = none()
+  let after = link("accumulate", t, none(), local, sink.next[0], i)
+  return generate(t.items["3"], previous, local, after, mut flow, mut ctx)
+}
+
+fn signature(name: String, arity: Nat) -> String {
+  name + "/" + arity.to_string()
+}
+
+// A closure stores names and definition indices. Keep the bodies in one
+// flat table so a chain of definitions does not duplicate its predecessors.
+fn captured(env: Value) -> Value {
+  var local = v.make("object")
+  for key in data.keys(env.items) {
+    if key != "#" {
+      v.put(mut local, key, env.items[key])
+    }
+  }
+  return local
+}
+
+// Only cross an expression that cannot backtrack. A generator on the
+// left of a pipe still has work to do after the recursive call returns.
+fn single(t: Value) -> Bool {
+  if t.kind == "reduce" {
+    return single(t.items["2"])
+  }
+  if t.kind in ["id", "var", "literal", "array"] {
+    return true
+  }
+  if t.kind == "neg" or t.kind == "optional" {
+    return single(t.items["0"])
+  }
+  if t.kind in ["binary", "index", "pipe"] {
+    return single(t.items["0"]) and single(t.items["1"])
+  }
+  if t.kind == "object" {
+    for key in data.keys(t.items) {
+      let pair = t.items[key]
+      if not single(pair.items["0"]) or not single(pair.items["1"]) {
+        return false
+      }
+    }
+    return true
+  }
+  return false
+}
+
+fn tailCalls(mut t: Value, key: String) -> Bool {
+  if t.kind == "call" and signature(t.text, len(t.items)) == key {
+    t.kind = "tail"
+    return true
+  }
+  if t.kind == "comma" or (t.kind == "pipe" and single(t.items["0"])) {
+    return tailCalls(mut t.items["1"], key)
+  }
+  if t.kind == "if" and single(t.items["0"]) {
+    let yes = tailCalls(mut t.items["1"], key)
+    let no = "2" in t.items and tailCalls(mut t.items["2"], key)
+    return yes or no
+  }
+  if t.kind == "bind" and single(t.items["0"]) and t.items["1"].kind == "var" {
+    return tailCalls(mut t.items["2"], key)
+  }
+  return false
+}
+
+fn callsFilter(t: Value, name: String) -> Bool {
+  if t.kind == "literal" {
+    return false
+  }
+  if t.kind == "call" and t.text == name and len(t.items) == 0 {
+    return true
+  }
+  for key in data.keys(t.items) {
+    if callsFilter(t.items[key], name) {
+      return true
+    }
+  }
+  return false
+}
+
+fn define(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  var local = captured(env)
+  var defs = v.get(env, "#")
+  let params = t.items["0"]
+  let key = signature(t.text, len(params.items))
+  v.put(mut local, key, v.make("function", len(defs.items).to_string()))
+  var closure = v.make("definition", t.text)
+  v.push(mut closure, params)
+  v.push(mut closure, t.items["1"])
+  v.push(mut closure, local)
+  var body = v.at(t, 1)
+  if tailCalls(mut body, key) {
+    v.push(mut closure, body)
+  }
+  v.push(mut defs, closure)
+  v.put(mut local, "#", defs)
+  if not ("2" in t.items) {
+    return true
+  }
+  return generate(t.items["2"], x, local, sink, mut flow, mut ctx)
+}
+
+fn invoke(t: Value, fnref: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if fnref.kind == "filter" {
+    return generate(fnref.items["0"], x, fnref.items["1"], sink, mut flow, mut ctx)
+  }
+  let closure = env.items["#"].items[fnref.text]
+  var local = v.at(closure, 2)
+  v.put(mut local, "#", env.items["#"])
+  return parameters(t, closure, 0, local, x, env, sink, mut flow, mut ctx)
+}
+
+fn functionBody(t: Value, closure: Value, local: Value, x: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if not ("3" in closure.items) {
+    return generate(closure.items["1"], x, local, sink, mut flow, mut ctx)
+  }
+  if t.kind == "tail" {
+    var jump = v.make("tail", t.text)
+    v.push(mut jump, x)
+    if len(t.items) > 0 {
+      v.push(mut jump, local)
+    }
+    return interrupt(mut flow, jump)
+  }
+  let body = closure.items["3"]
+  if generate(body, x, local, sink, mut flow, mut ctx) {
+    return true
+  }
+  while flow.issue.kind == "tail" and flow.issue.text == t.text {
+    let value = v.at(flow.issue, 0)
+    if len(t.items) == 0 {
+      if generate(body, value, local, sink, mut flow, mut ctx) {
+        return true
+      }
+    } else {
+      let args = v.at(flow.issue, 1)
+      if generate(body, value, args, sink, mut flow, mut ctx) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+fn parameters(t: Value, closure: Value, i: Nat, local: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if i == len(t.items) {
+    return functionBody(t, closure, local, x, sink, mut flow, mut ctx)
+  }
+  let key = i.to_string()
+  let param = closure.items["0"].items[key]
+  let expr = t.items[key]
+  var inner = local with { kind: "object" }
+  if param.kind != "var" or callsFilter(closure.items["1"], param.text) {
+    let forwarded = signature(expr.text, 0)
+    if expr.kind == "call" and len(expr.items) == 0 and forwarded in env.items and env.items[forwarded].kind == "filter" {
+      v.put(mut inner, signature(param.text, 0), env.items[forwarded])
+    } else {
+      var filter = v.make("filter")
+      v.push(mut filter, expr)
+      v.push(mut filter, env)
+      v.put(mut inner, signature(param.text, 0), filter)
+    }
+  }
+  if param.kind != "var" {
+    return parameters(t, closure, i + 1, inner, x, env, sink, mut flow, mut ctx)
+  }
+  inner.text = i.to_string()
+  let slot = reserve(mut flow, inner)
+  let after = link("parameter", t, x, env, sink, slot)
+  let ok = generate(expr, x, env, after, mut flow, mut ctx)
+  flow.depth -= 1
+  return ok
+}
+
+fn parameterValue(y: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let t = sink.tree
+  let refKey = signature(t.text, len(t.items))
+  let id = sink.env.items[refKey].text
+  let closure = sink.env.items["#"].items[id]
+  var local = flow.slots[sink.slot] with {}
+  let i = v.nat(v.integer(local))
+  let key = i.to_string()
+  local.text = ""
+  v.put(mut local, closure.items["0"].items[key].text, y)
+  if t.kind == "tail" and not single(t.items[key]) {
+    return parameters(t with { kind: "call" }, closure, i + 1, local, sink.x, sink.env, sink.next[0], mut flow, mut ctx)
+  }
+  return parameters(t, closure, i + 1, local, sink.x, sink.env, sink.next[0], mut flow, mut ctx)
+}
+
+fn sendEnvironment(sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  // The index continuation already holds the key, even for $ENV[expr].
+  // Only expose the requested value unless the filter needs the object.
+  if sink.tag == "index" and sink.x.kind == "string" {
+    return send(environment.get(sink.x.text), sink.next[0], mut flow, mut ctx)
+  }
+  return send(environment.snapshot(), sink, mut flow, mut ctx)
+}
+
+fn callFilter(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let name = t.text
+  let n = len(t.items)
+  let key = signature(name, n)
+  if t.kind != "builtin" and key in env.items {
+    return invoke(t, env.items[key], x, env, sink, mut flow, mut ctx)
+  }
+  if n == 0 {
+    if name == "empty" {
+      return true
+    }
+    if x.kind == "array" and (name == "sort" or name == "unique") {
+      return ordered(t, x, env, sink, mut flow, mut ctx)
+    }
+    if (name == "first" or name == "last") and x.kind == "array" and len(x.items) > 0 {
+      let key = if name == "first" {
+        "0"
+      } else {
+        (len(x.items) - 1).to_string()
+      }
+      return send(x.items[key], sink, mut flow, mut ctx)
+    }
+    if name == "recurse" {
+      return descend(x, sink, mut flow, mut ctx)
+    }
+    if name == "input" or name == "inputs" {
+      return readInput(name, sink, mut flow, mut ctx)
+    }
+    if name == "input_filename" {
+      return send(v.get(ctx.data, "filename"), sink, mut flow, mut ctx)
+    }
+    if name == "input_line_number" {
+      return send(v.get(ctx.data, "line"), sink, mut flow, mut ctx)
+    }
+    if name == "env" {
+      return sendEnvironment(sink, mut flow, mut ctx)
+    }
+    if name == "modulemeta" {
+      let meta = modules.meta(x, v.get(ctx.data, "origin").text, v.get(ctx.data, "dirs"))
+      return deliver(meta, sink, mut flow, mut ctx)
+    }
+    if name == "get_prog_origin" or name == "get_jq_origin" {
+      let field = if name == "get_prog_origin" {
+        "origin"
+      } else {
+        "jq_origin"
+      }
+      let origin = if field in ctx.data.items {
+        v.get(ctx.data, field)
+      } else {
+        v.str(".")
+      }
+      return send(origin, sink, mut flow, mut ctx)
+    }
+    if name == "get_search_list" {
+      let dirs = v.get(ctx.data, "dirs")
+      if len(dirs.items) > 0 {
+        return send(dirs, sink, mut flow, mut ctx)
+      }
+      var defaults = v.make("array")
+      for dir in ["~/.jq", "$ORIGIN/../lib/jq", "$ORIGIN/../lib"] {
+        v.push(mut defaults, v.str(dir))
+      }
+      return send(defaults, sink, mut flow, mut ctx)
+    }
+    if name == "debug" {
+      return debug(x, mut ctx) and send(x, sink, mut flow, mut ctx)
+    }
+    if name == "stderr" {
+      return writeDebug(fmt.stringify(x), mut ctx) and send(x, sink, mut flow, mut ctx)
+    }
+  }
+  if n == 1 {
+    let f = t.items["0"]
+    if name == "path" {
+      return generatePaths(f, x, env, sink, mut flow, mut ctx)
+    }
+    if name == "del" or name == "map_values" {
+      return deliver(paths.apply(t, x, env, mut ctx, eval), sink, mut flow, mut ctx)
+    }
+    if name == "select" or name == "error" or name == "debug" {
+      if name == "select" {
+        let test = predicate(f, x, env)
+        if test.kind == "error" {
+          return interrupt(mut flow, test)
+        }
+        if test.kind != "unknown" {
+          return not v.truth(test) or send(x, sink, mut flow, mut ctx)
+        }
+      }
+      // Only select needs the original input in its continuation.
+      let after = if name == "select" {
+        link(name, none(), x, none(), sink)
+      } else {
+        link(name, none(), none(), none(), sink)
+      }
+      if not generate(f, x, env, after, mut flow, mut ctx) {
+        return false
+      }
+      return name != "debug" or send(x, sink, mut flow, mut ctx)
+    }
+    if name == "repeat" {
+      while generate(f, x, env, sink, mut flow, mut ctx) {
+      }
+      return false
+    }
+    if name in ["first", "last", "isempty", "add", "fromstream", "truncate_stream"] {
+      return counted(t, v.num(1), x, env, sink, mut flow, mut ctx)
+    }
+    if name == "walk" {
+      return walk(f, x, env, sink, mut flow, mut ctx)
+    }
+    if name == "map" or name == "with_entries" or name.ends_with("_by") {
+      return transform(t, x, env, sink, mut flow, mut ctx)
+    }
+    if name == "paths" or name == "pick" {
+      return pathFilter(t, x, env, sink, mut flow, mut ctx)
+    }
+  }
+  if n == 2 and name in ["limit", "skip", "nth"] {
+    if t.items["0"].kind == "literal" {
+      return counted(t, t.items["0"].items["0"], x, env, sink, mut flow, mut ctx)
+    }
+    let after = link("count", t, x, env, sink)
+    return generate(t.items["0"], x, env, after, mut flow, mut ctx)
+  }
+  if n > 0 and (name == "all" or name == "any" or name == "IN") {
+    return quantify(t, x, env, sink, mut flow, mut ctx)
+  }
+  if name == "recurse" or name == "while" or name == "until" {
+    return recurse(t, x, env, sink, mut flow, mut ctx)
+  }
+  if name == "INDEX" or name == "JOIN" {
+    return relational(t, x, env, sink, mut flow, mut ctx)
+  }
+  if name == "sub" or name == "gsub" {
+    return substitute(t, x, env, sink, mut flow, mut ctx)
+  }
+  return arguments(t, v.make("array"), x, env, sink, mut flow, mut ctx)
+}
+
+// jq's native calls push arguments in reverse order. Filter definitions
+// that bind their arguments to variables evaluate them left to right.
+fn argumentKey(t: Value, i: Nat) -> String {
+  let n = len(t.items)
+  if n <= 1 or t.text in ["range", "scan", "split", "splits"] {
+    return i.to_string()
+  }
+  return (n - i - 1).to_string()
+}
+
+fn arguments(t: Value, args: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let i = len(args.items)
+  let n = len(t.items)
+  if i == n {
+    if t.text == "range" {
+      return rangeFilter(args, sink, mut flow, mut ctx)
+    }
+    let result = builtin.apply(t.text, x, args)
+    if result.kind == "unknown" {
+      return fail(mut flow, signature(t.text, n) + " is not defined")
+    }
+    if t.text == "setpath" and v.deepTree(len(args.items["0"].items)) {
+      let ok = deliver(result, sink, mut flow, mut ctx)
+      v.release(take result)
+      return ok
+    }
+    return deliverOwned(take result, sink, mut flow, mut ctx)
+  }
+  let key = argumentKey(t, i)
+  let expr = t.items[key]
+  if expr.kind == "literal" {
+    var more = args with {}
+    v.put(mut more, key, expr.items["0"])
+    return arguments(t, more, x, env, sink, mut flow, mut ctx)
+  }
+  if x.deep and single(expr) {
+    let values = eval(expr, x, env, mut ctx)
+    if values.kind != "stream" {
+      return interrupt(mut flow, values)
+    }
+    if len(values.items) == 0 {
+      return true
+    }
+    var more = args with {}
+    more.items[key] = v.owned(take values.items["0"])
+    let ok = arguments(t, more, x, env, sink, mut flow, mut ctx)
+    if more.items[key].deep {
+      v.release(take more)
+    }
+    return ok
+  }
+  let slot = reserve(mut flow, args)
+  let after = link("argument", t, x, env, sink, slot)
+  let ok = generate(expr, x, env, after, mut flow, mut ctx)
+  flow.depth -= 1
+  return ok
+}
+
+fn argument(y: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  var args = flow.slots[sink.slot] with {}
+  let key = argumentKey(sink.tree, len(args.items))
+  v.put(mut args, key, y)
+  return arguments(sink.tree, args, sink.x, sink.env, sink.next[0], mut flow, mut ctx)
+}
+
+fn nextBuffered(mut buffer: Value) -> Value {
+  let cursor = v.nat(v.integer(v.get(buffer, "cursor")))
+  if not ("inputs" in buffer.items) or cursor >= len(buffer.items["inputs"].items) {
+    return v.make("eof")
+  }
+  let y = v.at(buffer.items["inputs"], cursor)
+  v.put(mut buffer, "cursor", v.num(v.signed(cursor + 1)))
+  let line = if "lines" in buffer.items {
+    v.at(buffer.items["lines"], cursor)
+  } else {
+    v.num(v.signed(cursor + 1))
+  }
+  v.put(mut buffer, "line", line)
+  if "filenames" in buffer.items {
+    let filename = v.at(buffer.items["filenames"], cursor)
+    v.put(mut buffer, "filename", filename)
+  }
+  return y
+}
+
+fn readInput(name: String, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  while true {
+    let y = if ctx.live {
+      session.read(mut ctx)
+    } else {
+      nextBuffered(mut ctx.data)
+    }
+    if y.kind == "eof" {
+      break
+    }
+    if not deliverOwned(take y, sink, mut flow, mut ctx) {
+      return false
+    }
+    if name == "input" {
+      return true
+    }
+  }
+  return name == "inputs" or fail(mut flow, "break")
+}
+
+fn writeDebug(message: String, mut ctx: Session) -> Bool {
+  if ctx.live { return output.diagnostic(mut ctx.result, message) }
+  if not ("debug" in ctx.data.items) {
+    v.put(mut ctx.data, "debug", v.make("array"))
+  }
+  v.push(mut ctx.data.items["debug"], v.str(message))
+  return true
+}
+
+fn debug(y: Value, mut ctx: Session) -> Bool {
+  let message = output.debug(y, ctx.options)
+  return writeDebug(message, mut ctx)
+}
+
+fn rangeFilter(args: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let n = len(args.items)
+  var current = if n == 1 {
+    v.num(0)
+  } else {
+    v.at(args, 0)
+  }
+  let stop = v.at(args, (n - 1).min(1))
+  let step = if n == 3 {
+    v.at(args, 2)
+  } else {
+    v.num(1)
+  }
+  if n < 3 and (current.kind != "number" or stop.kind != "number") {
+    return fail(mut flow, "Range bounds must be numeric")
+  }
+  let direction = ops.compare(step, v.num(0))
+  if direction == 0 {
+    return true
+  }
+  if current.kind == "number" and stop.kind == "number" and step.kind == "number" {
+    let a = v.integer(current)
+    let b = v.integer(stop)
+    let delta = v.integer(step)
+    if a.to_string() == current.text and b.to_string() == stop.text and delta.to_string() == step.text and -9007199254740991 <= a <= 9007199254740991 and -9007199254740991 <= b <= 9007199254740991 and -9007199254740991 <= delta <= 9007199254740991 {
+      var i = a
+      while (delta > 0 and i < b) or (delta < 0 and i > b) {
+        if not send(v.num(i), sink, mut flow, mut ctx) {
+          return false
+        }
+        i += delta
+      }
+      return true
+    }
+  }
+  while (direction > 0 and ops.compare(current, stop) < 0) or (direction < 0 and ops.compare(current, stop) > 0) {
+    if not send(current, sink, mut flow, mut ctx) {
+      return false
+    }
+    current = ops.binary("+", current, step)
+    if current.kind == "error" {
+      return interrupt(mut flow, current)
+    }
+  }
+  return true
+}
+
+fn stopped(flow: Flow, slot: Nat) -> Bool {
+  flow.issue.kind == "stop" and flow.issue.text == slot.to_string()
+}
+
+fn finish(mut flow: Flow, slot: Nat) -> Bool {
+  interrupt(mut flow, v.make("stop", slot.to_string()))
+}
+
+fn counted(t: Value, count: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let name = t.text
+  let n = v.integer(count)
+  if ops.compare(count, v.num(0)) < 0 {
+    if name == "nth" {
+      return fail(mut flow, "nth doesn't support negative indices")
+    }
+    return fail(mut flow, name + " doesn't support negative count")
+  }
+  if name == "limit" and ops.compare(count, v.num(0)) == 0 {
+    return true
+  }
+  let rounded = if name == "limit" and ops.compare(count, v.num(n)) > 0 {
+    builtin.apply("ceil", count, v.make("array"))
+  } else {
+    v.num(n)
+  }
+  let i = reserve(mut flow, rounded)
+  if count.kind != "number" {
+    data.put(mut flow.slots, i, count)
+  }
+  if name == "last" {
+    flow.slots[i] = v.make("missing")
+  }
+  if name == "add" or name == "fromstream" {
+    flow.slots[i] = none()
+  }
+  if name == "truncate_stream" {
+    data.put(mut flow.slots, i, x)
+  }
+  let after = link(name, none(), none(), none(), sink, i)
+  let expr = t.items[(len(t.items) - 1).to_string()]
+  let ok = if name == "truncate_stream" {
+    generate(expr, none(), env, after, mut flow, mut ctx)
+  } else {
+    generate(expr, x, env, after, mut flow, mut ctx)
+  }
+  flow.depth -= 1
+  if not ok and not stopped(flow, i) {
+    return false
+  }
+  if name == "isempty" {
+    return send(v.flag(ok), sink, mut flow, mut ctx)
+  }
+  if name == "add" or (name == "last" and flow.slots[i].kind != "missing") {
+    let final = flow.slots[i] with {}
+    return send(final, sink, mut flow, mut ctx)
+  }
+  return true
+}
+
+fn consume(y: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let name = sink.tag
+  let i = sink.slot
+  let next = sink.next[0]
+  if name == "isempty" {
+    return finish(mut flow, i)
+  }
+  if name == "any" or name == "all" {
+    if v.truth(y) == (name == "any") {
+      return finish(mut flow, i)
+    }
+    return true
+  }
+  if name == "last" {
+    data.put(mut flow.slots, i, y)
+    return true
+  }
+  if name == "add" {
+    let sum = ops.binary("+", flow.slots[i], y)
+    if sum.kind == "error" {
+      return interrupt(mut flow, sum)
+    }
+    flow.slots[i] = sum
+    return true
+  }
+  if name == "fromstream" or name == "truncate_stream" {
+    return streamStep(y, sink, mut flow, mut ctx)
+  }
+  if flow.slots[i].kind != "number" {
+    let result = ops.binary("-", flow.slots[i], v.num(1))
+    if result.kind == "error" {
+      return interrupt(mut flow, result)
+    }
+  }
+  let n = v.integer(flow.slots[i])
+  if name == "nth" or name == "skip" {
+    if n > 0 {
+      flow.slots[i] = v.num(n - 1)
+      return true
+    }
+    if name == "skip" {
+      return send(y, next, mut flow, mut ctx)
+    }
+  }
+  if not send(y, next, mut flow, mut ctx) {
+    return false
+  }
+  if name == "limit" and n > 1 {
+    flow.slots[i] = v.num(n - 1)
+    return true
+  }
+  return finish(mut flow, i)
+}
+
+fn children() -> Value {
+  var each = v.make("each")
+  v.push(mut each, v.make("id"))
+  return each
+}
+
+fn quantify(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let n = len(t.items)
+  var source = children()
+  var test = v.make("id")
+  if t.text == "IN" {
+    source = v.make("binary", "==")
+    v.push(mut source, t.items["0"])
+    if n == 1 {
+      v.push(mut source, v.make("id"))
+    } else {
+      v.push(mut source, t.items["1"])
+    }
+  } else {
+    if n == 2 {
+      source = v.at(t, 0)
+    }
+    if n > 0 {
+      test = v.at(t, n - 1)
+    }
+  }
+  let i = reserve(mut flow, none())
+  let tag = if t.text == "all" {
+    "all"
+  } else {
+    "any"
+  }
+  let after = link(tag, none(), none(), none(), sink, i)
+  let check = link("pipe", test, none(), env, after)
+  let ok = generate(source, x, env, check, mut flow, mut ctx)
+  flow.depth -= 1
+  if not ok and not stopped(flow, i) {
+    return false
+  }
+  return send(v.flag(ok == (tag == "all")), sink, mut flow, mut ctx)
+}
+
+fn descend(x: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if not send(x, sink, mut flow, mut ctx) {
+    return false
+  }
+  for key in data.keys(x.items) {
+    if not descend(x.items[key], sink, mut flow, mut ctx) {
+      return false
+    }
+  }
+  return true
+}
+
+fn recurse(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let name = t.text
+  if name == "recurse" {
+    if not send(x, sink, mut flow, mut ctx) {
+      return false
+    }
+    if single(t.items["0"]) and (not ("1" in t.items) or single(t.items["1"])) {
+      var current = x with {}
+      while true {
+        let values = eval(t.items["0"], current, env, mut ctx)
+        if values.kind != "stream" {
+          return interrupt(mut flow, values)
+        }
+        if len(values.items) == 0 {
+          return true
+        }
+        current = v.at(values, 0)
+        if "1" in t.items {
+          let tests = eval(t.items["1"], current, env, mut ctx)
+          if tests.kind != "stream" {
+            return interrupt(mut flow, tests)
+          }
+          if len(tests.items) == 0 or not v.truth(tests.items["0"]) {
+            return true
+          }
+        }
+        if not send(current, sink, mut flow, mut ctx) {
+          return false
+        }
+      }
+    }
+    let after = link("recurse", t, none(), env, sink)
+    if "1" in t.items {
+      var select = v.make("call", "select")
+      v.push(mut select, t.items["1"])
+      let test = link("pipe", select, none(), env, after)
+      return generate(t.items["0"], x, env, test, mut flow, mut ctx)
+    }
+    return generate(t.items["0"], x, env, after, mut flow, mut ctx)
+  }
+  if not single(t.items["0"]) or not single(t.items["1"]) {
+    let after = link("loop", t, x, env, sink)
+    return generate(t.items["0"], x, env, after, mut flow, mut ctx)
+  }
+  // Iterate the usual single-successor case without growing the native stack.
+  var current = x with {}
+  while true {
+    let tests = eval(t.items["0"], current, env, mut ctx)
+    if tests.kind != "stream" {
+      return interrupt(mut flow, tests)
+    }
+    if len(tests.items) == 0 {
+      return true
+    }
+    let yes = v.truth(tests.items["0"])
+    if yes and not send(current, sink, mut flow, mut ctx) {
+      return false
+    }
+    if yes != (name == "while") {
+      return true
+    }
+    let updates = eval(t.items["1"], current, env, mut ctx)
+    if updates.kind != "stream" {
+      return interrupt(mut flow, updates)
+    }
+    if len(updates.items) == 0 {
+      return true
+    }
+    current = v.at(updates, 0)
+  }
+  return true
+}
+
+fn sortedIndices(t: Value, x: Value, env: Value, mut ctx: Session) -> Order uses Files fails Value {
+  if len(t.items) == 0 {
+    return try ordering.plan(t.text, x, v.make("id"))
+  }
+  let f = t.items["0"]
+  if not x.deep {
+    match ordering.plan(t.text, x, f) {
+      Ok(order) => { return order }
+      Err(issue) => { if issue.kind != "unknown" { return Err(issue) } }
+    }
+  }
+  // Keep every output of a general key filter, including empty key tuples.
+  // Finish evaluation and all comparisons before any consumer can run.
+  let keys = mappedValues(f, x, env, true, mut ctx)
+  if keys.kind != "array" { return Err(keys) }
+  let result = ordering.plan(t.text, keys, v.make("id"))
+  if keys.deep { v.release(take keys) }
+  return try result
+}
+
+// Replace fixed reads of the group with indices into a small array of their
+// results. Every use of the original input must be accounted for. Remaining
+// expressions still run through the usual evaluator, including field errors.
+fn groupReads(mut t: Value, env: Value, mut reads: List[Value]) -> Bool {
+  if t.kind == "literal" { return true }
+  let slot = len(reads)
+  if t.kind == "call" and len(t.items) == 0 and not (signature(t.text, 0) in env.items) {
+    match t.text {
+      "length" => data.append(mut reads, v.make("length"))
+      "first" => data.append(mut reads, v.num(0))
+      "last" => data.append(mut reads, v.num(-1))
+      _ => { return false }
+    }
+  } else if t.kind == "index" and t.items["0"].kind == "id" {
+    let key = sliceBound(t.items["1"])
+    if key.kind != "number" or v.integer(key).to_string() != key.text { return false }
+    data.append(mut reads, key)
+  } else if t.kind == "slice" and t.items["0"].kind == "id" {
+    let (lo, hi) = literalBounds(t)
+    if not ops.validBound(lo) or not ops.validBound(hi) { return false }
+    var slice = v.make("slice")
+    slice.items["0"] = v.owned(take lo)
+    slice.items["1"] = v.owned(take hi)
+    data.append(mut reads, slice)
+  } else {
+    if not (t.kind in ["object", "pair", "array", "index", "binary", "neg", "comma"]) { return false }
+    for key in data.keys(t.items) {
+      if not groupReads(mut t.items[key], env, mut reads) { return false }
+    }
+    return true
+  }
+  t = v.make("index")
+  t.items["0"] = v.make("id")
+  t.items["1"] = v.make("literal")
+  t.items["1"].items["0"] = v.num(v.signed(slot))
+  return true
+}
+
+fn orderedEach(x: Value, order: Order, sink: Sink, mut flow: Flow, mut ctx: Session, reads: List[Value] = []) -> Bool {
+  var i = 0
+  while i < order.size {
+    if len(order.groups) > 0 {
+      let group = ordering.group(x, order, i, reads)
+      if not sendOwned(take group, sink, mut flow, mut ctx) { return false }
+    } else if order.deferred or len(order.documents) > 0 {
+      let row = ordering.document(order, i)
+      if not sendOwned(take row, sink, mut flow, mut ctx) { return false }
+    } else if not send(x.items[order.ids[i].to_string()], sink, mut flow, mut ctx) {
+      return false
+    }
+    i += 1
+  }
+  return true
+}
+
+// A consumer can borrow ordered rows or request a window without constructing
+// an intermediate sorted array. A map only retains one group at a time.
+fn orderedQuery(x: Value, order: Order, t: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if t.kind == "pipe" {
+    let after = link("pipe", t.items["1"], none(), env, sink)
+    return orderedQuery(x, order, t.items["0"], env, after, mut flow, mut ctx)
+  }
+  if t.kind == "each" and t.items["0"].kind == "id" {
+    return orderedEach(x, order, sink, mut flow, mut ctx)
+  }
+  if t.kind == "call" and not (signature(t.text, len(t.items)) in env.items) {
+    if t.text == "length" and len(t.items) == 0 {
+      return send(v.num(v.signed(order.size)), sink, mut flow, mut ctx)
+    }
+    if t.text == "map" and len(t.items) == 1 {
+      var inner = Flow(v.make("array"), none(), 0, {})
+      let collect = Sink("collect", none(), none(), none(), 0, [])
+      var after = link("pipe", t.items["0"], none(), env, collect)
+      var reads: List[Value] = []
+      if len(order.groups) > 0 and not x.deep and not groupReads(mut after.tree, env, mut reads) {
+        after.tree = t.items["0"] with {}
+        reads = []
+      }
+      if not orderedEach(x, order, after, mut inner, mut ctx, reads) {
+        return interrupt(mut flow, inner.issue)
+      }
+      return sendOwned(take inner.out, sink, mut flow, mut ctx)
+    }
+  }
+  if t.kind == "slice" and t.items["0"].kind == "id" {
+    let (lo, hi) = literalBounds(t)
+    if ops.validBound(lo) and ops.validBound(hi) {
+      return orderedSlice(x, order, lo, hi, sink, mut flow, mut ctx)
+    }
+  }
+  let result = ordering.array(x, order, 0, order.size)
+  let ok = generate(t, result, env, sink, mut flow, mut ctx)
+  if result.deep { v.release(take result) }
+  return ok
+}
+
+fn orderedSlice(x: Value, order: Order, lo: Value, hi: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let (begin, end) = ops.limits(order.size, lo, hi)
+  let result = ordering.array(x, order, begin, end)
+  return sendOwned(take result, sink, mut flow, mut ctx)
+}
+
+fn ordered(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  match sortedIndices(t, x, env, mut ctx) {
+    Err(issue) => interrupt(mut flow, issue)
+    Ok(order) => {
+      if sink.tag == "pipe" {
+        return orderedQuery(x, order, sink.tree, sink.env, sink.next[0], mut flow, mut ctx)
+      }
+      if sink.tag == "each" {
+        return orderedEach(x, order, sink.next[0], mut flow, mut ctx)
+      }
+      if sink.tag == "slice" and ops.validBound(sink.x) and ops.validBound(sink.env) {
+        return orderedSlice(x, order, sink.x, sink.env, sink.next[0], mut flow, mut ctx)
+      }
+      let result = ordering.array(x, order, 0, order.size)
+      return sendOwned(take result, sink, mut flow, mut ctx)
+    }
+  }
+}
+
+fn transform(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let name = t.text
+  if x.kind == "array" and name in ["sort_by", "group_by", "unique_by"] {
+    return ordered(t, x, env, sink, mut flow, mut ctx)
+  }
+  if name == "with_entries" {
+    let entries = builtin.apply("to_entries", x, v.make("array"))
+    if entries.kind == "error" {
+      return interrupt(mut flow, entries)
+    }
+    let mapped = mappedValues(t.items["0"], entries, env, false, mut ctx)
+    if mapped.kind != "array" {
+      return interrupt(mut flow, mapped)
+    }
+    return deliver(builtin.apply("from_entries", mapped, v.make("array")), sink, mut flow, mut ctx)
+  }
+  let mapped = mappedValues(t.items["0"], x, env, name != "map", mut ctx)
+  if mapped.kind != "array" {
+    return interrupt(mut flow, mapped)
+  }
+  if name == "map" {
+    return sendOwned(take mapped, sink, mut flow, mut ctx)
+  }
+  return deliver(builtin.order(name, x, mapped), sink, mut flow, mut ctx)
+}
+
+fn mappedValues(f: Value, x: Value, env: Value, grouped: Bool, mut ctx: Session) -> Value {
+  if x.kind != "array" and x.kind != "object" {
+    return v.make("error", "Cannot iterate over " + fmt.describe(x))
+  }
+  var flow = Flow(v.make("array"), none(), 0, {})
+  let sink = Sink("collect", none(), none(), none(), 0, [])
+  for key in data.keys(x.items) {
+    if grouped {
+      var values = eval(f, x.items[key], env, mut ctx)
+      if values.kind != "stream" {
+        return values
+      }
+      values.kind = "array"
+      if values.deep { flow.out.deep = true }
+      flow.out.items[len(flow.out.items).to_string()] = v.owned(take values)
+    } else if not generate(f, x.items[key], env, sink, mut flow, mut ctx) {
+      return flow.issue
+    }
+  }
+  return v.owned(take flow.out)
+}
+
+fn walk(f: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if x.kind != "array" and x.kind != "object" {
+    return generate(f, x, env, sink, mut flow, mut ctx)
+  }
+  var result = v.make(x.kind)
+  let end = Sink("collect", none(), none(), none(), 0, [])
+  for key in data.keys(x.items) {
+    var inner = Flow(v.make("stream"), none(), 0, {})
+    if x.kind == "array" {
+      if not walk(f, x.items[key], env, end, mut inner, mut ctx) {
+        return interrupt(mut flow, inner.issue)
+      }
+      for i in data.keys(inner.out.items) {
+        v.push(mut result, inner.out.items[i])
+      }
+    } else {
+      let slot = reserve(mut inner, v.num(1))
+      let first = link("first", none(), none(), none(), end, slot)
+      if not walk(f, x.items[key], env, first, mut inner, mut ctx) and not stopped(inner, slot) {
+        return interrupt(mut flow, inner.issue)
+      }
+      if "0" in inner.out.items {
+        v.put(mut result, key, inner.out.items["0"])
+      }
+    }
+  }
+  return generate(f, result, env, sink, mut flow, mut ctx)
+}
+
+fn generatePaths(selector: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if selector.kind == "comma" {
+    return generatePaths(selector.items["0"], x, env, sink, mut flow, mut ctx) and generatePaths(selector.items["1"], x, env, sink, mut flow, mut ctx)
+  }
+  if selector.kind == "pipe" and selector.items["0"].kind == "comma" {
+    let choices = selector.items["0"]
+    for key in data.keys(choices.items) {
+      var branch = v.make("pipe")
+      v.push(mut branch, choices.items[key])
+      v.push(mut branch, selector.items["1"])
+      if not generatePaths(branch, x, env, sink, mut flow, mut ctx) {
+        return false
+      }
+    }
+    return true
+  }
+  if selector.kind == "index" and selector.items["0"].kind == "id" and selector.items["1"].kind != "literal" {
+    let after = link("pathKey", none(), x, none(), sink)
+    return generate(selector.items["1"], x, env, after, mut flow, mut ctx)
+  }
+  var limit = 0
+  if sink.tag == "first" or sink.tag == "isempty" {
+    limit = 1
+  }
+  if sink.tag == "limit" {
+    limit = v.nat(v.integer(flow.slots[sink.slot]))
+  }
+  if sink.tag == "nth" {
+    limit = v.nat(v.integer(flow.slots[sink.slot])) + 1
+  }
+  match paths.collect(selector, x, env, mut ctx, eval, limit) {
+    Ok(found) => deliver(found, sink, mut flow, mut ctx)
+    Err(issue) => interrupt(mut flow, issue)
+  }
+}
+
+fn pathFilter(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  if t.text == "pick" {
+    let found = paths.apply(t with { text: "path" }, x, env, mut ctx, eval)
+    if found.kind != "stream" {
+      return interrupt(mut flow, found)
+    }
+    var picked = none()
+    for key in data.keys(found.items) {
+      let path = found.items[key]
+      let child = ops.getpath(x, path)
+      if child.kind == "error" {
+        return interrupt(mut flow, child)
+      }
+      picked = ops.setpath(picked, path, child)
+      if picked.kind == "error" {
+        return interrupt(mut flow, picked)
+      }
+    }
+    return send(picked, sink, mut flow, mut ctx)
+  }
+  let found = builtin.apply("paths", x, v.make("array"))
+  if found.kind != "stream" {
+    return interrupt(mut flow, found)
+  }
+  for key in data.keys(found.items) {
+    let path = found.items[key]
+    let child = ops.getpath(x, path)
+    if child.kind == "error" {
+      return interrupt(mut flow, child)
+    }
+    let select = link("select", none(), path, none(), sink)
+    if not generate(t.items["0"], child, env, select, mut flow, mut ctx) {
+      return false
+    }
+  }
+  return true
+}
+
+fn streamStep(y: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let path = v.at(y, 0)
+  let i = sink.slot
+  let n = len(path.items)
+  if sink.tag == "truncate_stream" {
+    let count = v.integer(flow.slots[i])
+    if v.signed(n) <= count {
+      return true
+    }
+    let shortened = ops.cut(path, v.num(count), none())
+    if shortened.kind == "error" {
+      return interrupt(mut flow, shortened)
+    }
+    var event = y with {}
+    v.put(mut event, "0", shortened)
+    return send(event, sink.next[0], mut flow, mut ctx)
+  }
+  let leaf = len(y.items) == 2
+  if leaf {
+    let result = ops.setpath(flow.slots[i], path, v.at(y, 1))
+    if result.kind == "error" {
+      return interrupt(mut flow, result)
+    }
+    flow.slots[i] = result
+  }
+  if (leaf and n == 0) or (not leaf and n == 1) {
+    let complete = flow.slots[i] with {}
+    flow.slots[i] = none()
+    return send(complete, sink.next[0], mut flow, mut ctx)
+  }
+  return true
+}
+
+fn relational(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let n = len(t.items)
+  if t.text == "INDEX" {
+    let source = if n == 1 {
+      children()
+    } else {
+      v.at(t, 0)
+    }
+    let i = reserve(mut flow, v.make("object"))
+    let after = link("INDEX", t.items[(n - 1).to_string()], none(), env, sink, i)
+    let ok = generate(source, x, env, after, mut flow, mut ctx)
+    flow.depth -= 1
+    if not ok {
+      return false
+    }
+    let index = flow.slots[i] with {}
+    return send(index, sink, mut flow, mut ctx)
+  }
+  let indices = eval(t.items["0"], x, env, mut ctx)
+  if indices.kind != "stream" {
+    return interrupt(mut flow, indices)
+  }
+  for key in data.keys(indices.items) {
+    if n == 2 {
+      var batch = Flow(v.make("array"), none(), 0, {})
+      let end = Sink("collect", none(), none(), none(), 0, [])
+      let after = link("JOIN", t, indices.items[key], env, end)
+      if not iterate(x, after, mut batch, mut ctx) {
+        return interrupt(mut flow, batch.issue)
+      }
+      if not send(batch.out, sink, mut flow, mut ctx) {
+        return false
+      }
+    } else {
+      let after = link("JOIN", t, indices.items[key], env, sink)
+      if not generate(t.items["1"], x, env, after, mut flow, mut ctx) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+fn row(y: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let t = sink.tree
+  if sink.tag == "INDEX" {
+    let keys = eval(t, y, sink.env, mut ctx)
+    if keys.kind != "stream" {
+      return interrupt(mut flow, keys)
+    }
+    for key in data.keys(keys.items) {
+      v.put(mut flow.slots[sink.slot], fmt.stringify(keys.items[key]), y)
+    }
+    return true
+  }
+  let position = if len(t.items) == 2 {
+    "1"
+  } else {
+    "2"
+  }
+  let keys = eval(t.items[position], y, sink.env, mut ctx)
+  if keys.kind != "stream" {
+    return interrupt(mut flow, keys)
+  }
+  var pair = v.make("array")
+  v.push(mut pair, y)
+  for key in data.keys(keys.items) {
+    let other = ops.lookup(sink.x, keys.items[key])
+    if other.kind == "error" {
+      return interrupt(mut flow, other)
+    }
+    v.push(mut pair, other)
+  }
+  if "3" in t.items {
+    return generate(t.items["3"], pair, sink.env, sink.next[0], mut flow, mut ctx)
+  }
+  return send(pair, sink.next[0], mut flow, mut ctx)
+}
+
+fn substitute(t: Value, x: Value, env: Value, sink: Sink, mut flow: Flow, mut ctx: Session) -> Bool {
+  let patterns = eval(t.items["0"], x, env, mut ctx)
+  if patterns.kind != "stream" {
+    return interrupt(mut flow, patterns)
+  }
+  for p in data.keys(patterns.items) {
+    let modifiers = eval(v.at(t, 2), x, env, mut ctx)
+    if modifiers.kind != "stream" {
+      return interrupt(mut flow, modifiers)
+    }
+    for m in data.keys(modifiers.items) {
+      let found = strings.edits(t.text, x, patterns.items[p], modifiers.items[m])
+      if found.kind == "error" {
+        return interrupt(mut flow, found)
+      }
+      var replacements = v.make("array")
+      for key in data.keys(found.items) {
+        let inserts = eval(t.items["1"], found.items[key].items["captures"], env, mut ctx)
+        if inserts.kind != "stream" {
+          return interrupt(mut flow, inserts)
+        }
+        v.push(mut replacements, inserts)
+      }
+      if not deliver(strings.replace(x, found, replacements), sink, mut flow, mut ctx) {
+        return false
+      }
+    }
+  }
+  return true
+}
